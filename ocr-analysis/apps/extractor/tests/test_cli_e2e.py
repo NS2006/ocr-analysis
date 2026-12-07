@@ -115,18 +115,19 @@ def test_only_masked_identity_text_left_and_only_for_readable_files(run):
     assert all(rows[f"{n}/{FILENAME}"]["log"]["teks_keluar_karakter"] > 0 for n in ("unsigned", "signed", "scan"))
 
 
-def test_full_resolution_reads_touch_only_identity_and_signature_pages(run):
+def test_only_identity_text_leaves_and_middle_pages_are_read_only_locally_for_a_missing_title(run):
     _, rows, _, _, _ = run
     for name in ("unsigned", "signed", "scan"):
         log = rows[f"{name}/{FILENAME}"]["log"]
         selected = {*log["p_id"], log["p_ttd"]}
-        deep = {
-            int(page)
-            for page, components in log["komponen_halaman"].items()
-            if any("300dpi" in c or c.endswith(":masked") for c in components)
-        }
-        assert deep <= selected, (name, deep, selected)
-        assert "2" not in log["komponen_halaman"]  # the salary page is never read, not even its text layer
+        sent = {int(page) for page, components in log["komponen_halaman"].items() if any(c.endswith(":masked") for c in components)}
+        assert sent <= set(log["p_id"]), (name, sent)
+        # This identity page names no title, so the pages before the signature page are searched for one, locally:
+        # each native page's text layer, and only the first scanned page by OCR. None names a title, so none is kept
+        # and none is sent; the salary never leaves (see the payload test above).
+        assert log["halaman_tambahan"] == {}
+        deep = {int(page) for page, components in log["komponen_halaman"].items() if any("300dpi" in c for c in components)}
+        assert deep <= selected | ({2} if name == "scan" else set()), (name, deep, selected)
 
 
 def test_logs_carry_no_names_or_identity_numbers(run):

@@ -75,25 +75,34 @@ function vendor(row: RowFacts): FieldValue {
     if (company) return doubt(named, note('vendor.claude_reads', { company }));
     return doubt(named, note('vendor.not_found'));
   }
-  return sure(named, note(company ? 'vendor.claude_same' : 'vendor.printed'));
+  // The folder often abbreviates the company; Claude's full name as printed is shown instead (owner 2026-12-07).
+  if (company) return sure(company, note('vendor.folder_matches', { folder: named }));
+  return sure(named, note('vendor.printed'));
 }
 
-/** ENTITAS is only ever in the filename (`Nama - Masa Kontrak - ENTITAS`); the document is not checked for it. */
+/** ENTITAS is the client or work location the employee is placed at. The filename's ENTITAS decides which one, and
+ *  with the file name sent to Claude the document's version of it is shown (owner 2026-12-07). With no ENTITAS in the
+ *  filename, the work location (else the client) the document prints is shown for a check. */
 function entity(row: RowFacts): FieldValue {
-  if (!row.entityFromFilename) return doubt(null, note('entity.missing'));
-  return sure(row.entityFromFilename, note('entity.filename'));
+  const named = row.entityFromFilename;
+  const printed = row.entityFromDocument;
+  if (!named) return printed ? doubt(printed, note('entity.document_only')) : doubt(null, note('entity.missing'));
+  if (printed && row.entityMatch === true) return sure(printed, note('entity.document_matches', { name: named }));
+  if (printed && row.entityMatch === false) return doubt(named, note('entity.document_says', { name: printed }));
+  return sure(named, note('entity.filename'));
 }
 
-/** Claude's reading checks the filename's name against the employee party of the document. When both name the same
- *  person the filename's spelling is kept, as with the patterns, since OCR can misspell a scanned name that Claude
- *  then copies faithfully. */
+/** Claude's reading checks the filename's name against the employee party of the document. The document's name is
+ *  always the value (owner 2026-12-07): the filename often shortens it. A spelling difference stays yellow with the
+ *  filename's name in the note, since OCR can misspell a scanned name that Claude then copies faithfully. */
 function nameFromClaude(row: RowFacts, read: string): FieldValue {
   const named = row.filenameStandard ? row.nameFromFilename : null;
   if (!named) return doubt(read, note('name.claude_no_format'));
-  if (row.nameMatch === 'different') return doubt(read, note('name.filename_says', { name: named }));
-  if (row.nameMatch === 'similar') return doubt(named, note('name.claude_reads', { name: read }));
-  if (unsure(row.readConfidence.name)) return doubt(named, note('name.claude_unsure'));
-  return sure(named, note('name.claude_same'));
+  if (row.nameMatch === 'different' || row.nameMatch === 'similar') {
+    return doubt(read, note('name.filename_says', { name: named }));
+  }
+  if (unsure(row.readConfidence.name)) return doubt(read, note('name.claude_unsure'));
+  return sure(read, note('name.claude_same'));
 }
 
 function name(row: RowFacts): FieldValue {

@@ -23,10 +23,15 @@ BLOCK_GAP = 2  # unlabelled lines (a wrapped address) may sit inside an identity
 
 # OCR puts debris before a row (`: Jenis Kelamin : Pria`, `| Posisi Kerja : Kurir`); a numbered clause stays prose.
 _ROW = re.compile(r"^[\s:;|.,'\"!*>_-]*(?P<label>[A-Za-z][\w ./,()&|!-]{0,40}?)\s*[:;：]\s*(?P<value>\S.*)$")
-# `Jabatan`, `Posisi`, `Jabatan/Posisi`, `Posisi Kerja`; OCR may leave one or two letters of debris before it.
+# `Jabatan`, `Posisi`, `Jabatan/Posisi`, `Posisi Kerja`; OCR may leave one or two letters of debris before it, and a
+# list may number it (`a. Posisi Kerja`).
 _POSITION_LABEL = re.compile(
-    r"^(?:[a-z]{1,2}\s+)?(?:jabatan|posisi)(?:\s*[/|]\s*(?:jabatan|posisi))?(?:\s+kerja)?$", re.IGNORECASE
+    r"^(?:[a-z0-9]{1,2}[.)]?\s+)?(?:jabatan|posisi)(?:\s*[/|]\s*(?:jabatan|posisi))?(?:\s+kerja)?$", re.IGNORECASE
 )
+# A `Posisi` row needs no identity block around it when no party block is either: `Perusahaan menempatkan Karyawan
+# ... dengan kondisi sebagai berikut: a. Posisi Kerja : X, b. Lokasi Kerja : Y` (a real vendor contract, 2026-12-07).
+# Only `Posisi`: the company's signatory row is `Jabatan`.
+_WORK_POSITION_LABEL = re.compile(r"^(?:[a-z0-9]{1,2}[.)]?\s+)?posisi(?:\s+kerja)?$", re.IGNORECASE)
 # Each party's block opens with a name row; OCR reads `Nama` as `Hama`, `Hema` or `Narna` too.
 _NAME_LABEL = re.compile(r"^[nhm][ae](?:m|rn|nn|n)a(?:\s+(?:lengkap|karyawan|pekerja))?$", re.IGNORECASE)
 # An unlabelled line that is prose, not a wrapped value: the company block ends `bertindak untuk dan atas nama ...`.
@@ -36,13 +41,14 @@ _PERSONAL_LABEL = re.compile(r"n[i1l|!]k\b|ktp|induk\s+kependudukan|lahir|ttl|je
 # An unlabelled line holding the NIK: OCR read the row's colon as something else (`No. KTP/NIK 1 3201...`).
 _NIK_DIGITS = re.compile(r"\d{12,}")
 # The words that end a position in a sentence; OCR may glue the next word on with a dash (`Merchandiser-dengan`).
-_VALUE = rf"(?P<{{name}}>[^,.;:()\"“”]{{{{2,{MAX_CHARS}}}}}?)(?=[\s\-–—]+(?:yang|dengan|di|pada|untuk|dimulai|terhitung|sejak|selama|dan|sesuai|ditempatkan)\b|\s*[,.;:()\"“”]|$)"
+# `sebagai tenaga : X` puts the title after a colon, often on the next line (a real vendor contract, 2026-12-07).
+_VALUE = rf"(?:tenaga(?:\s+kerja)?\s*:\s*)?(?P<{{name}}>[^,.;:()\"“”]{{{{2,{MAX_CHARS}}}}}?)(?=[\s\-–—]+(?:yang|dengan|di|pada|untuk|dimulai|terhitung|sejak|selama|dan|sesuai|ditempatkan)\b|\s*[,.;:()\"“”]|$)"
 _SENTENCE = re.compile(
     # never `selaku` or `bertindak sebagai`: that is how the company's signatory is introduced
     r"\b(?:mempekerjakan|memberikan\s+pekerjaan\s+kepada|mengangkat|menerima)\s+(?:\S+\s+){1,3}?sebagai\s+"
     + _VALUE.format(name="hired")
     # `Dalam jabatannya sebagai Kurir, PEKERJA wajib ...`, `... atas pelaksanaan pekerjaan sebagai Kurir sesuai ...`
-    + r"|\b(?:dipekerjakan|bekerja|tugas|ditempatkan|jabatannya|pekerjaan)\s+sebagai\s+"
+    + r"|\b(?:dipekerjakan|bekerja|tugas|tugasnya|ditempatkan|jabatannya|pekerjaan)\s+sebagai\s+"
     + _VALUE.format(name="works")
     + r"|\b(?:dengan|pada)\s+(?:jabatan|posisi)\s+(?:sebagai\s+)?"
     + _VALUE.format(name="titled"),
@@ -50,7 +56,7 @@ _SENTENCE = re.compile(
 )
 # What follows `sebagai` without being a position: the employment status, or `sebagai berikut`.
 _NOT_POSITION = re.compile(
-    r"^(?:berikut|tersebut|(?:karyawan|pekerja|pegawai|tenaga\s+kerja)"
+    r"^(?:berikut|tersebut|(?:karyawan|pekerja|pegawai|tenaga(?:\s+(?:kerja|alih\s+daya))?)"
     r"(?:\s+(?:kontrak|tetap|harian|lepas|waktu\s+tertentu|pkwt|perusahaan))*)$",
     re.IGNORECASE,
 )
@@ -59,6 +65,9 @@ _COMPANY = re.compile(r"\b(?:PT|CV|Tbk|Persero)\b", re.IGNORECASE)
 # A sentence followed by this introduces the company's signatory (`dalam jabatannya sebagai Direktur, bertindak
 # untuk dan atas nama PT ...`), not the employee.
 _SIGNATORY_AFTER = re.compile(r".{0,40}?\b(?:bertindak|mewakili|atas\s+nama)\b", re.IGNORECASE | re.DOTALL)  # .match
+# ... and so does one shortly after `diwakili oleh` (`diwakili oleh <nama> dalam jabatannya sebagai HR Department`).
+_SIGNATORY_BEFORE = re.compile(r"\bdiwakili\b", re.IGNORECASE)
+SIGNATORY_BEFORE_WINDOW = 80
 # A token with no letter or digit inside a title is OCR debris (`Live Chat ' | Agent`); `-`, `&` and `/` are kept.
 _DEBRIS_TOKEN = re.compile(r"^[^\w&/\-–]+$")
 # OCR reads Q as O: `Staff OC/Packing`, `Ouality Control`.
@@ -116,11 +125,14 @@ def _from_identity_blocks(text: str, ocr: bool) -> list[_Candidate]:
 
     def close() -> None:
         nonlocal nik_line
-        if nik_line or any(_PERSONAL_LABEL.search(m.group("label")) for _, m in block):
-            for start, m in block:
-                if _POSITION_LABEL.match(m.group("label").strip()) and (value := _clean(m.group("value"), ocr)):
-                    offset = start + m.start("value")
-                    found.append(_Candidate(value, PositionSource.LABEL, offset, offset + len(m.group("value"))))
+        personal = nik_line or any(_PERSONAL_LABEL.search(m.group("label")) for _, m in block)
+        party = any(_NAME_LABEL.match(m.group("label").strip()) for _, m in block)
+        for start, m in block:
+            label = m.group("label").strip()
+            accepted = _POSITION_LABEL.match(label) if personal else not party and _WORK_POSITION_LABEL.match(label)
+            if accepted and (value := _clean(m.group("value"), ocr)):
+                offset = start + m.start("value")
+                found.append(_Candidate(value, PositionSource.LABEL, offset, offset + len(m.group("value"))))
         block.clear()
         nik_line = False
 
@@ -147,6 +159,8 @@ def _from_sentences(text: str, ocr: bool) -> list[_Candidate]:
     for m in _SENTENCE.finditer(flat):
         group = next(g for g in ("hired", "works", "titled") if m.group(g))
         if _SIGNATORY_AFTER.match(flat, m.end(group)):
+            continue
+        if _SIGNATORY_BEFORE.search(flat, max(0, m.start() - SIGNATORY_BEFORE_WINDOW), m.start()):
             continue
         if value := _clean(m.group(group), ocr):
             found.append(_Candidate(value, PositionSource.SENTENCE, m.start(group), m.end(group)))

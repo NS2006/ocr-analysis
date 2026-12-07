@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from pathlib import Path, PurePath
@@ -13,11 +14,19 @@ import numpy as np
 from rapidfuzz import fuzz
 
 from contract_extractor.common.config import Settings
-from contract_extractor.extractor_method.llm.base import ExtractionResult, Extractor, ExtractorError, ImageTask
+from contract_extractor.extractor_method.llm.base import (
+    ExtractionResult,
+    Extractor,
+    ExtractorError,
+    FileContext,
+    FilenameCheck,
+    ImageTask,
+)
 from contract_extractor.common.dates import months_between
 from contract_extractor.common.layout import PageText
 from contract_extractor.common.models import (
     Decision,
+    FilenameRead,
     FileResult,
     Level,
     LlmPeriod,
@@ -40,6 +49,7 @@ from contract_extractor.document.pdf.reader import (
     DocumentRead,
     InputRejected,
     read_document,
+    read_native_pages,
     validate_pdf_bytes,
     validate_pdf_file,
 )
@@ -65,7 +75,7 @@ from contract_extractor.extractor_method.pattern.filename import (
 )
 from contract_extractor.identity_page import masked_jpegs
 from contract_extractor.signature.ink import find_meterai
-from contract_extractor.extractor_method.llm.masking import PAGE_SEPARATOR, MaskLeakError, mask_pages
+from contract_extractor.extractor_method.llm.masking import mask_all_numbers, PAGE_SEPARATOR, MaskLeakError, mask_pages, mask_text
 from contract_extractor.extractor_method.pattern.nik import check_nik, find_nik, nik_spot
 from contract_extractor.extractor_method.pattern.position import SAME_POSITION, find_position
 from contract_extractor.document.pages.page_classify import vendor_note
@@ -160,6 +170,8 @@ CALL_IDENTITY_PAGE = "halaman_identitas"
 NAME_PAGE_KEY, NAME_PAGE_SIGNATURE = "nama_halaman", "tanda_tangan"
 # Set when the second OCR's reading completed a period Tesseract's text left a date of unread.
 PERIOD_FROM_KEY, PERIOD_FROM_SECOND = "periode_dari", "pembaca_kedua"
+# `validasi_nama_file` key set when Claude read the file name and gave the verdicts (`_use_filename_check`).
+FILENAME_FROM_KEY, FILENAME_FROM_LLM = "nama_file_dari", "llm"
 # The patterns' own reasons for a yellow file; the fallback extractor's verification decides them afresh.
 _PATTERN_REASONS = (REASON_NAME_NOT_IN_SOURCE, REASON_PERIOD_NOT_IN_SOURCE)
 _NIK_STATUS_REASONS = {
@@ -189,6 +201,20 @@ _LEVEL_ORDER = (Level.GREEN, Level.YELLOW, Level.RED)
 
 # Unclassified pages carry content in a non-standard form (a pasted photo, outlined text): read them rather than skip.
 _NEEDS_OCR = (PageKind.SCAN, PageKind.HYBRID, PageKind.UNCLASSIFIED)
+# Scanned pages past the identity page that OCR reads at most, for a period or title the identity page lacks: each
+# costs seconds of CPU, and the clause that lacks is usually on the next page (see `_read_past_identity`).
+EXTRA_SCAN_PAGES = 3
+EXTRA_PERIOD, EXTRA_POSITION, EXTRA_ENTITY = "periode", "posisi", "entitas"
+# A page that names the client or the work location (ENTITAS): `pemberi kerja (PT ...)`, `klien PT ...`,
+# `Lokasi Kerja : ...`, `ditempatkan di PT ...`. The word "klien" alone names nobody.
+_ENTITY_NAMED = re.compile(
+    r"pemberi\s+kerja\s*[:(]?\s*(?:pt|cv)\b|\bklien\s*[:(]?\s*(?:pt|cv)\b|lokasi\s+kerja\s*(?::|di\b)"
+    r"|ditempatkan\s+di\s+(?:pt|cv)\b|perusahaan\s+pengguna\s*[:(]?\s*(?:pt|cv)\b",
+    re.IGNORECASE,
+)
+# Scanned pages before the last that OCR reads at most, from the end backward, while no page read scores as the
+# signature page (see `_select_and_read`). Native pages are always all scored: their text layer costs nothing.
+EXTRA_SIGNATURE_SCANS = 3
 
 
 @dataclass
@@ -201,6 +227,16 @@ class _PagesRead:
     # The identity pages as the second OCR reads them, read at most once per file (see `_second_pages`).
     second: list[PageText] | None = None
     second_tried: bool = False
+    # EXTRA_PERIOD/EXTRA_POSITION -> a page past the identity pages that field was read from (`_read_past_identity`).
+    extra: dict[str, PageText] = field(default_factory=dict)
+    # The 'claude_page' mode: a page past the identity pages that names the client or work location, sent with every
+    # number masked (`_read_past_identity`, `_entity_text`).
+    entity: PageText | None = None
+
+    @property
+    def extra_pages(self) -> list[PageText]:
+        """The extra pages, each once, in page order."""
+        return sorted({page.number: page for page in self.extra.values()}.values(), key=lambda page: page.number)
 
 
 def file_id(filename: str) -> str:
@@ -216,21 +252,26 @@ def _add_reason(result: FileResult, reason: str) -> None:
 def _select_and_read(
     data: bytes, doc: DocumentRead, result: FileResult, employee_name: str, quality_name: str, ocr: OcrRunner | None
 ) -> _PagesRead:
-    """Tahap 1 and 2. The first page is the identity page and the last the signature page (owner 2026-11-10), so only
-    those two are read, in full, and then scored to check that each looks like one; the middle pages are never read.
-    Choosing the pages from a rough read of the first 3 and last 5 made a scan of 7 pages or more take about 27-29 s
-    against 16 s for one of 2 pages (800 synthetic contracts, 2026-11-10)."""
+    """Tahap 1 and 2. The first page is the identity page (owner 2026-11-10) and is read in full with the last page.
+    The signature page is the page that scores best as one (owner 2026-12-07: real contracts sign on page 4 of 9 and 6
+    of 8, attachments after): every native page past the first is scored from its text layer, which costs nothing, and
+    only while no page read scores as the signature page are scanned pages before the last read by OCR, from the end
+    backward (EXTRA_SIGNATURE_SCANS). Choosing the pages from a rough OCR of the first 3 and last 5 made a scan of 7 pages
+    or more take about 27-29 s against 16 s for one of 2 pages (800 synthetic contracts, 2026-11-10)."""
     components = result.log.komponen_halaman
-    for page in doc.texts:
+    numbers = doc.read_pages
+    middle = [n for n in range(numbers[0] + 1, numbers[-1]) if n in doc.kinds and n not in doc.blank] if numbers else []
+    middle_scans = [n for n in middle if doc.kinds[n] in _NEEDS_OCR][::-1][:EXTRA_SIGNATURE_SCANS]
+    texts = [*doc.texts, *read_native_pages(data, [n for n in middle if doc.kinds[n] is PageKind.NATIVE])]
+    for page in texts:
         components.setdefault(page.number, []).append("text_layer")
 
-    numbers = doc.read_pages
     to_ocr = [n for n in numbers if doc.kinds.get(n) in _NEEDS_OCR]
     if to_ocr and ocr is None:
         _add_reason(result, REASON_OCR_UNAVAILABLE)
-    renderer = PageRenderer(data) if to_ocr and ocr is not None else None
+    renderer = PageRenderer(data) if (to_ocr or middle_scans) and ocr is not None else None
     try:
-        native = {page.number: page for page in doc.texts}
+        native = {page.number: page for page in texts}
         read_pages: dict[int, PageText] = {}
         passed: set[int] = set()
         engines: dict[int, str] = {}
@@ -261,7 +302,7 @@ def _select_and_read(
                 if outcome.passed:
                     passed.add(number)
 
-        for number in numbers:
+        for number in [*numbers, *(n for n in middle if n in native)]:
             read(number)
         selection = select_pages(list(read_pages.values()), doc.n_pages, employee_name, doc.blank)
         if selection.ambiguous and renderer is not None and ocr is not None:
@@ -273,6 +314,12 @@ def _select_and_read(
             for number in turned:
                 read(number)
             if turned:
+                selection = select_pages(list(read_pages.values()), doc.n_pages, employee_name, doc.blank)
+        if selection.p_id and renderer is not None and ocr is not None:
+            for number in middle_scans:
+                if selection.p_ttd is not None:
+                    break
+                read(number)
                 selection = select_pages(list(read_pages.values()), doc.n_pages, employee_name, doc.blank)
         if renderer is not None and any(n not in passed for n in to_ocr):
             _add_reason(result, REASON_OCR_LOW_CONFIDENCE)
@@ -389,16 +436,98 @@ def _turn_upright(
     return True
 
 
-def _prepare_extraction(result: FileResult, p_id_pages: list[PageText], max_chars_per_page: int) -> str | None:
-    """Tahap 3, local part: regex period from the raw P_id text, then the masked payload for the extractor.
+def _read_past_identity(
+    data: bytes,
+    doc: DocumentRead,
+    result: FileResult,
+    parsed: ParsedFilename,
+    pages: _PagesRead,
+    ocr: OcrRunner | None,
+    entity: bool = False,
+) -> None:
+    """Tahap 2b. Some contracts state the period or the title past the first page: of 12 real vendor contracts
+    (2026-12-07), 3 had the period only on page 4 of 8 and 3 the title only on page 2 of 5. When the identity pages give
+    no period at all (no date, no conflict, and the filename's dates not printed) or no title, the pages between the
+    identity and signature pages are read in order: a native page from its text layer, cheaply, and a scanned page by
+    OCR, at most EXTRA_SCAN_PAGES and only when it passes the quality check. The first page whose patterns read a
+    complete period without a conflict, or a title, is kept for that field (`pages.extra`). Its masked text joins the
+    text sent for a native file, but it is never read for the NIK, and its period never mixes with the identity pages'
+    dates. With `entity` (the 'claude_page' mode, owner 2026-12-07) the same search looks for the first page naming the
+    client or work location when the identity pages name none (`pages.entity`): one vendor names it only on page 3."""
+    if not pages.p_id_pages or not result.log.p_id:
+        return
+    regex = find_period(PAGE_SEPARATOR.join(page.text for page in pages.p_id_pages))
+    need_period = not (regex.tanggal_mulai or regex.tanggal_selesai or regex.ambigu) and not _filename_dates_printed(
+        parsed, pages.p_id_pages
+    )
+    need_title = find_position(pages.p_id_pages).log.status is PositionStatus.MISSING
+    need_entity = entity and not any(_ENTITY_NAMED.search(page.text) for page in pages.p_id_pages)
+    if not (need_period or need_title or need_entity):
+        return
+    first = max(result.log.p_id) + 1
+    end = result.log.p_ttd if result.log.p_ttd is not None and result.log.p_ttd >= first else doc.n_pages + 1
+    middle = [n for n in range(first, end) if n in doc.kinds and n not in doc.blank]
+    native = {page.number: page for page in read_native_pages(data, [n for n in middle if doc.kinds[n] is PageKind.NATIVE])}
+    scans = [n for n in middle if doc.kinds[n] in _NEEDS_OCR][:EXTRA_SCAN_PAGES] if ocr is not None else []
+    renderer = PageRenderer(data, pages.turns) if scans else None
+    try:
+        for number in middle:
+            page = native.get(number)
+            if page is not None and "text_layer" not in result.log.komponen_halaman.get(number, []):
+                result.log.komponen_halaman.setdefault(number, []).append("text_layer")
+            elif number in scans and renderer is not None and ocr is not None:
+                outcome = ocr.read(renderer, number)
+                result.log.komponen_halaman.setdefault(number, []).append(f"{outcome.engine or 'none'}@{ocr.read_dpi}dpi")
+                result.log.ocr_conf[number] = round(outcome.mean_conf, 3)
+                page = outcome.page if outcome.passed else None  # a failed read could split digits that masking misses
+            if page is None:
+                continue
+            if need_period and EXTRA_PERIOD not in pages.extra:
+                found = find_period(page.text)
+                if found.tanggal_mulai and found.tanggal_selesai and not found.ambigu:
+                    pages.extra[EXTRA_PERIOD] = page
+            if need_title and EXTRA_POSITION not in pages.extra:
+                if find_position([page]).log.status is PositionStatus.FOUND:
+                    pages.extra[EXTRA_POSITION] = page
+            if need_entity and pages.entity is None and _ENTITY_NAMED.search(page.text):
+                pages.entity = page
+            if (
+                (EXTRA_PERIOD in pages.extra or not need_period)
+                and (EXTRA_POSITION in pages.extra or not need_title)
+                and (pages.entity is not None or not need_entity)
+            ):
+                break
+    finally:
+        if renderer is not None:
+            renderer.close()
+    result.log.halaman_tambahan = {key: page.number for key, page in sorted(pages.extra.items())}
+    if pages.entity is not None:
+        result.log.halaman_tambahan[EXTRA_ENTITY] = pages.entity.number
+
+
+def _sent_pages(result: FileResult) -> list[int]:
+    """The pages whose masked text or image goes to the extractor: the identity pages and any extra page."""
+    extra = [n for key, n in result.log.halaman_tambahan.items() if key != EXTRA_ENTITY]  # entity: `_entity_text`
+    return sorted({*result.log.p_id, *extra})
+
+
+def _prepare_extraction(
+    result: FileResult, p_id_pages: list[PageText], max_chars_per_page: int, extra: dict[str, PageText] | None = None
+) -> str | None:
+    """Tahap 3, local part: regex period from the raw P_id text, then the masked payload for the extractor. An extra
+    page read for the period (`_read_past_identity`) gives the regex period instead, and every extra page joins the
+    payload.
 
     Returns the only text allowed to leave the machine, or None when masking fails closed. Nothing is sent here.
     """
     if not p_id_pages:
         return None
-    result.log.periode_regex = find_period(PAGE_SEPARATOR.join(page.text for page in p_id_pages))
+    extra = extra or {}
+    period_source = [extra[EXTRA_PERIOD]] if EXTRA_PERIOD in extra else p_id_pages
+    result.log.periode_regex = find_period(PAGE_SEPARATOR.join(page.text for page in period_source))
+    sent = sorted({page.number: page for page in [*p_id_pages, *extra.values()]}.values(), key=lambda p: p.number)
     try:
-        masked = mask_pages([page.text for page in p_id_pages], max_chars_per_page)
+        masked = mask_pages([page.text for page in sent], max_chars_per_page)
     except MaskLeakError:
         _add_reason(result, REASON_MASK_LEAK)
         return None
@@ -491,6 +620,8 @@ def _needs_second_position(result: FileResult) -> bool:
     log, confidence = result.log.posisi, result.confidence.get("posisi")
     if result.posisi is None or log is None or log.sumber is PositionSource.LLM or log.cocok_llm is not None:
         return False
+    if EXTRA_POSITION in result.log.halaman_tambahan:
+        return False  # read from a page past the identity pages, which the second reader does not read
     return confidence is not None and confidence < POSITION_SURE
 
 
@@ -560,7 +691,9 @@ def _second_confirms_period(
     return second_pages is not None and _filename_dates_printed(parsed, second_pages)
 
 
-def _second_read(data: bytes, result: FileResult, pages: _PagesRead, ocr: OcrRunner | None, level: Level) -> Level:
+def _second_read(
+    data: bytes, result: FileResult, pages: _PagesRead, ocr: OcrRunner | None, level: Level, title: bool = True
+) -> Level:
     """Tahap 3, second local reader: when the NIK or the position Tesseract read from a scan is unsure, the second OCR
     (RapidOCR) reads the identity pages again and the same patterns run on its text. The same value from both engines
     makes it green; anything else leaves it as it was, for the NIK crop or a person. Returns the NIK's level.
@@ -568,7 +701,7 @@ def _second_read(data: bytes, result: FileResult, pages: _PagesRead, ocr: OcrRun
     On 800 synthetic contracts (benchmark, 2026-11-07) the two engines read the same value in 269 of the 317 text cells
     Tesseract left yellow, all 269 right; where they differed, RapidOCR was right in 46 of 48 and Tesseract in none,
     so a difference is never settled locally: two of those 48 had both wrong."""
-    nik, position = _needs_second_nik(result), _needs_second_position(result)
+    nik, position = _needs_second_nik(result), title and _needs_second_position(result)
     if not (nik or position):
         return level
     second = _second_pages(data, result, pages, ocr)
@@ -637,12 +770,15 @@ def _read_nik_crop(
     return _worst(level, Level.YELLOW)
 
 
-def _read_position(result: FileResult, p_id_pages: list[PageText]) -> None:
-    """The employee's position from the raw P_id text; an extra output that does not gate the decision."""
+def _read_position(result: FileResult, p_id_pages: list[PageText], extra_page: PageText | None = None) -> None:
+    """The employee's position from the raw P_id text, or from the extra page read for it when the identity pages
+    give none (`_read_past_identity`); an extra output that does not gate the decision."""
     if not p_id_pages:
         result.log.posisi = PositionLog()
         return
     read = find_position(p_id_pages)
+    if read.log.status is PositionStatus.MISSING and extra_page is not None:
+        read = find_position([extra_page])
     result.posisi = read.posisi
     result.log.posisi = read.log
     if read.confidence is not None:
@@ -776,6 +912,8 @@ def _extract(
     assist: bool = False,
     p_ttd_page: PageText | None = None,
     second_pages: list[PageText] | None = None,
+    context: FileContext | None = None,
+    claude_title: bool = False,
 ) -> dict[str, Level]:
     """Tahap 3, cloud part: send the masked payload and verify the answer locally. Whenever nothing is sent or the
     call fails, the file is read the local way (pattern mode), so the extractor never leaves a file worse off.
@@ -804,10 +942,10 @@ def _extract(
             return {"extraction": pattern_level}
 
     result.log.teks_keluar_karakter = len(payload)  # counted on send: a failed call may still have delivered it
-    for number in result.log.p_id:
+    for number in _sent_pages(result):
         result.log.komponen_halaman.setdefault(number, []).append(f"{extractor.name}:masked")
     try:
-        extraction = extractor.extract(payload)
+        extraction = extractor.extract(payload, context) if context else extractor.extract(payload)
     except ExtractorError as exc:
         _count_call(result, extractor, "teks", exc.usage)
         _add_reason(result, f"{REASON_EXTRACTOR_ERROR}:{exc.kind}")
@@ -817,7 +955,7 @@ def _extract(
     verified = verify_extraction(extraction, payload, result.log.periode_regex)
     result.vendor_dokumen = verified.vendor  # decides only a vendor folder the pages do not print (`_check_vendor`)
     if not assist or title_unsure:
-        _merge_position(result, verified)
+        _merge_position(result, verified, cross_check=not claude_title)
     if pattern_level is not None and pattern_level is not Level.YELLOW:
         return {"extraction": pattern_level}
     if pattern_level is not None:
@@ -825,7 +963,8 @@ def _extract(
         result.log.alasan = [r for r in result.log.alasan if r not in _PATTERN_REASONS]
         result.log.validasi_nama_file = {}
         result.log.llm_cadangan = True
-    return _use_extraction(result, verified, extraction, parsed, p_id_pages)
+    levels = _use_extraction(result, verified, extraction, parsed, p_id_pages)
+    return _use_filename_check(result, extraction.nama_file, levels) if context and extraction.nama_file else levels
 
 
 def _use_extraction(
@@ -874,6 +1013,7 @@ def _read_identity_image(
     parsed: ParsedFilename,
     extractor: Extractor | None,
     ocr: OcrRunner | None,
+    context: FileContext | None = None,
 ) -> dict[str, Level] | None:
     """Tahap 3 in the 'claude_page' mode (owner 2026-11-16): Claude reads the name, period, title and employer from
     the identity page image with the NIK blacked out (`identity_page`), in place of the patterns and the masked text.
@@ -881,6 +1021,8 @@ def _read_identity_image(
     call failed. The caller then reads the masked text as in the OCR mode, so a file is never left worse off."""
     if extractor is None or not pages.p_id_pages:
         return None
+    # An extra page (`_read_past_identity`) is never sent as an image: a page past the identity page may hold the
+    # salary, which masked text loses line by line but an image would show. Its local reading fills what Claude leaves.
     with PageRenderer(data, pages.turns) as renderer:
         jpegs = masked_jpegs(pages.p_id_pages, lambda page: _page_image(renderer, page, ocr))
     if jpegs is None:
@@ -889,14 +1031,15 @@ def _read_identity_image(
     for number in result.log.p_id:
         result.log.komponen_halaman.setdefault(number, []).append(f"{extractor.name}:{CALL_IDENTITY_PAGE}")
     try:
-        answer = extractor.read_page(jpegs)
+        answer = extractor.read_page(jpegs, context) if context else extractor.read_page(jpegs)
     except ExtractorError as exc:
         _count_call(result, extractor, CALL_IDENTITY_PAGE, exc.usage)
         _add_reason(result, f"{REASON_EXTRACTOR_ERROR}:{exc.kind}")
         return None
     _count_call(result, extractor, CALL_IDENTITY_PAGE, answer.usage)
     _add_reason(result, REASON_IDENTITY_IMAGE)
-    return _use_page_answer(result, answer, parsed)
+    levels = _use_page_answer(result, answer, parsed)
+    return _use_filename_check(result, answer.nama_file, levels) if context and answer.nama_file else levels
 
 
 def _use_page_answer(result: FileResult, answer: ExtractionResult, parsed: ParsedFilename) -> dict[str, Level]:
@@ -908,12 +1051,18 @@ def _use_page_answer(result: FileResult, answer: ExtractionResult, parsed: Parse
     if start and end and end <= start:
         start = end = None  # not a period; a person reads it from the page
     written = answer.durasi_bulan.nilai
+    result.log.periode_llm = LlmPeriod(tanggal_mulai=start, tanggal_selesai=end, durasi_bulan=written)
+    sure_of_dates = min(answer.tanggal_mulai.confidence, answer.tanggal_selesai.confidence)
+    regex = result.log.periode_regex
+    from_extra = False
+    if not (start or end) and EXTRA_PERIOD in result.log.halaman_tambahan and regex is not None:
+        # The identity page shows no period; the extra page's regex read one (`_read_past_identity`). Green needs the
+        # filename to agree too, since the regex is then the only reader.
+        start, end, written, sure_of_dates, from_extra = regex.tanggal_mulai, regex.tanggal_selesai, regex.durasi_bulan, 1.0, True
     result.nama_karyawan = name
     result.tanggal_mulai, result.tanggal_selesai = start, end
     result.durasi_bulan = written or (months_between(start, end) if start and end else None)
-    result.log.periode_llm = LlmPeriod(tanggal_mulai=start, tanggal_selesai=end, durasi_bulan=written)
     result.confidence["nama"] = round(answer.nama_karyawan.confidence, 3) if name else 0.0
-    sure_of_dates = min(answer.tanggal_mulai.confidence, answer.tanggal_selesai.confidence)
     result.confidence["periode"] = round(sure_of_dates, 3) if start and end else 0.0
     result.vendor_dokumen = answer.vendor.nilai  # decides only a vendor folder the pages do not print
     if answer.posisi.nilai:
@@ -929,21 +1078,108 @@ def _use_page_answer(result: FileResult, answer: ExtractionResult, parsed: Parse
         return levels
     standard = FLAG_NONSTANDARD not in parsed.flags and FLAG_UNPARSED not in parsed.flags
     filename_agrees = standard and compare_period(parsed, start, end, written) is Match.COCOK
-    regex = result.log.periode_regex
-    regex_agrees = regex is not None and not regex.ambigu and (regex.tanggal_mulai, regex.tanggal_selesai) == (start, end)
+    regex_agrees = (
+        not from_extra
+        and regex is not None
+        and not regex.ambigu
+        and (regex.tanggal_mulai, regex.tanggal_selesai) == (start, end)
+    )
     sure = min(result.confidence["nama"], result.confidence["periode"]) >= SURE
     levels["extraction"] = Level.GREEN if sure and (filename_agrees or regex_agrees) else Level.YELLOW
     return levels
 
 
-def _merge_position(result: FileResult, verified: VerifiedExtraction) -> None:
+def _entity_text(pages: _PagesRead, in_payload: bool, max_chars: int) -> str | None:
+    """The page naming the client or work location, for the 'claude_page' call, with every number masked (owner
+    2026-12-07: a later page may hold the salary or other figures, and the name needs none). None without such a page,
+    when that page already goes in the masked text (`in_payload`), or when masking fails closed."""
+    page = pages.entity
+    if page is None or (in_payload and page.number in {p.number for p in pages.extra_pages}):
+        return None
+    try:
+        return mask_all_numbers(page.text)[:max_chars]  # masked first, so a cut never leaves part of a number
+    except MaskLeakError:
+        return None
+
+
+def _file_context(filename: str, vendor: str | None, entity_page: str | None = None) -> FileContext | None:
+    """The file name and vendor folder for the 'claude_page' call, masked as the page text is (owner 2026-12-07: Claude
+    splits the file name and judges it against the document). None when masking fails closed: then nothing of the
+    name is sent, and the local filename checks run instead."""
+    try:
+        name = mask_text(PurePath(filename).stem).text
+        folder = mask_text(vendor).text if vendor else None
+    except MaskLeakError:
+        return None
+    return FileContext(filename=name, vendor_folder=folder, entity_page=entity_page)
+
+
+def _use_filename_check(result: FileResult, check: FilenameCheck, levels: dict[str, Level]) -> dict[str, Level]:
+    """The 'claude_page' mode with the file name sent (owner 2026-12-07): Claude's reading of the file name and its
+    verdicts replace the local filename parse and checks, the ENTITAS, and the vendor check. The name and period are
+    green only when Claude read both from the document surely and says the file name names the same; a different
+    period is red, as with the local check; anything else yellow."""
+    result.nama_file = FilenameRead(
+        nama=check.nama, tanggal_mulai=check.tanggal_mulai, tanggal_selesai=check.tanggal_selesai, entitas=check.entitas
+    )
+    result.entitas = check.entitas
+    # The client or work location the document prints, the one the file name's ENTITAS names (owner 2026-12-07); the
+    # ENTITAS found in it counts as a match whatever Claude's verdict, as with the vendor below.
+    result.entitas_dokumen = check.entitas_dokumen
+    if check.entitas and check.entitas_dokumen:
+        same = check.entitas_cocok == "cocok" or vendor_in_text(check.entitas, check.entitas_dokumen)
+        result.log.validasi_entitas = (Match.COCOK if same else Match.TIDAK_COCOK).value
+    local_flags =(FLAG_NONSTANDARD, FLAG_UNPARSED, FLAG_FILENAME_MISMATCH)
+    result.flags = [f for f in result.flags if f not in local_flags] + ([] if check.nama else [FLAG_UNPARSED])
+    result.log.alasan = [r for r in result.log.alasan if r not in _PATTERN_REASONS]
+    result.log.validasi_nama_file = {
+        key: verdict
+        for key, verdict in (("nama", check.nama_cocok), ("periode", check.periode_cocok))
+        if verdict != "tidak_ada"
+    }
+    result.log.validasi_nama_file[FILENAME_FROM_KEY] = FILENAME_FROM_LLM
+
+    levels = dict(levels)
+    verdicts = (check.nama_cocok, check.periode_cocok)
+    period_read = bool(result.tanggal_mulai and result.tanggal_selesai)
+    sure = min(result.confidence.get("nama", 0.0), result.confidence.get("periode", 0.0)) >= SURE
+    if "tidak_cocok" in verdicts:
+        levels[COMPONENT_FILENAME] = Level.RED
+    else:
+        levels[COMPONENT_FILENAME] = Level.GREEN if verdicts == ("cocok", "cocok") else Level.YELLOW
+    if check.periode_cocok == "tidak_cocok" and period_read:
+        result.flags.append(FLAG_FILENAME_MISMATCH)  # the document states another period than the file name
+        levels["extraction"] = Level.RED
+    elif result.nama_karyawan and period_read and sure and verdicts == ("cocok", "cocok"):
+        levels["extraction"] = Level.GREEN
+    else:
+        levels["extraction"] = Level.YELLOW
+
+    if result.vendor and check.vendor_cocok != "tidak_ada":  # otherwise the local lookup still runs
+        # The folder printed in the employer name Claude read is a match whatever its verdict: a folder holding one
+        # word of the name (`Tridaya` for `PT Tridaya ...`) came back unsure on the real contracts (owner 2026-12-07).
+        in_name = bool(result.vendor_dokumen) and vendor_in_text(result.vendor, result.vendor_dokumen or "")
+        same = check.vendor_cocok == "cocok" or in_name
+        result.log.validasi_vendor = (Match.COCOK if same else Match.TIDAK_COCOK).value
+        result.log.vendor_dari = "llm"
+        if not same:
+            _add_reason(result, REASON_VENDOR_MISMATCH)
+        levels[COMPONENT_VENDOR] = Level.GREEN if same else Level.YELLOW
+    return levels
+
+
+def _merge_position(result: FileResult, verified: VerifiedExtraction, cross_check: bool = True) -> None:
     """The extractor's verified title wins, since it tells the employee's title from a placement or a department; the
-    local reading stays only as a check. Without a verified title from the extractor, the local reading is kept."""
+    local reading stays only as a check. Without a verified title from the extractor, the local reading is kept.
+    Without `cross_check` (the 'claude_page' mode, owner 2026-12-07) Claude alone judges the title: the local reading
+    no longer marks it, and only fills a title Claude did not give."""
     title = verified.position
     if title is None:
         return
     local = result.log.posisi or PositionLog()
-    if result.posisi is not None:
+    if not cross_check:
+        local = PositionLog(sumber=PositionSource.LLM)
+    elif result.posisi is not None:
         local.cocok_llm = fuzz.token_set_ratio(result.posisi.casefold(), title.casefold()) >= SAME_POSITION
         local.ocr_ragu = _unclear_scan_title(result)
     elif local.status is PositionStatus.CONFLICT:
@@ -1219,26 +1455,35 @@ def _process(
         levels = dict(pages.levels)
         if doc.issues:
             levels[COMPONENT_FORMAT] = Level.YELLOW  # read by OCR, but a person checks every non-standard file
-        payload =_prepare_extraction(result, pages.p_id_pages, settings.extractor.max_chars_per_page)
-        _second_period(data, result, parsed, pages, ocr)
-        levels[COMPONENT_NIK] = _read_nik(result, pages.p_id_pages)
-        _read_position(result, pages.p_id_pages)
-        # Both local OCR engines before the extractor: in the website's flow it is only asked what they leave unsure.
-        levels[COMPONENT_NIK] = _second_read(data, result, pages, ocr, levels[COMPONENT_NIK])
         assist = settings.extractor.assist
+        claude_reads = page_image and assist and extractor is not None  # Claude reads period, title, file name
+        _read_past_identity(data, doc, result, parsed, pages, ocr, entity=claude_reads)
+        payload = _prepare_extraction(result, pages.p_id_pages, settings.extractor.max_chars_per_page, pages.extra)
+        if not claude_reads:
+            _second_period(data, result, parsed, pages, ocr)
+        levels[COMPONENT_NIK] = _read_nik(result, pages.p_id_pages)
+        _read_position(result, pages.p_id_pages, pages.extra.get(EXTRA_POSITION))
+        # Both local OCR engines before the extractor: in the website's flow it is only asked what they leave unsure.
+        levels[COMPONENT_NIK] = _second_read(data, result, pages, ocr, levels[COMPONENT_NIK], not claude_reads)
+        native_identity = _text_layer_identity(pages.p_id_pages)
+        context = None
+        if claude_reads:
+            context = _file_context(filename, result.vendor, _entity_text(pages, native_identity, settings.extractor.max_chars_per_page))
+            if context is not None and context.entity_page and pages.entity is not None:
+                result.log.komponen_halaman.setdefault(pages.entity.number, []).append(f"{extractor.name}:entitas")
         read = None
-        if page_image and assist and _text_layer_identity(pages.p_id_pages):
+        if page_image and assist and native_identity:
             # A native identity page goes as its masked text layer, not an image (owner 2026-11-18): the text is exact,
             # and Claude reads the name, period, title and employer from it for every file, as the CLI's extractor
             # mode does, its answer checked against that text.
             read = _extract(
                 result, payload, pages.p_id_trusted, parsed, extractor, pages.p_id_pages, False, pages.p_ttd_page,
-                pages.second,
+                pages.second, context, claude_title=True,
             )
             if result.log.pembaca is Reader.LLM:
                 _add_reason(result, REASON_IDENTITY_TEXT)
         elif page_image and assist:
-            read = _read_identity_image(data, result, pages, parsed, extractor, ocr)
+            read = _read_identity_image(data, result, pages, parsed, extractor, ocr, context)
         if read is None:  # the OCR mode, or the page image could not be read
             read = _extract(
                 result, payload, pages.p_id_trusted, parsed, extractor, pages.p_id_pages, assist, pages.p_ttd_page,
@@ -1247,7 +1492,7 @@ def _process(
         levels.update(read)
         if assist:  # crops go to the extractor in the website's flow only; the CLI's extractor mode sends text alone
             levels[COMPONENT_NIK] = _read_nik_crop(data, result, pages, extractor, ocr, levels[COMPONENT_NIK])
-        vendor_level = _check_vendor(result, pages)
+        vendor_level = None if COMPONENT_VENDOR in read else _check_vendor(result, pages)
         if vendor_level is not None:
             levels[COMPONENT_VENDOR] = vendor_level
         levels["signature"] = _signature(data, doc, result, pages, parsed, ocr, extractor if assist else None)

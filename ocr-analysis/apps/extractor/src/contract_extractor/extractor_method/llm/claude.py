@@ -13,6 +13,7 @@ from contract_extractor.extractor_method.llm.base import (
     ExtractionResult,
     ExtractorError,
     ExtractorUnavailable,
+    FileContext,
     ImageAnswer,
     ImageTask,
 )
@@ -20,14 +21,12 @@ from contract_extractor.extractor_method.llm.prompt import (
     IMAGE_PROMPTS,
     IMAGE_REQUEST,
     IMAGE_SCHEMAS,
-    OUTPUT_SCHEMA,
-    PAGE_PROMPT,
-    PAGE_SCHEMA,
-    SYSTEM_PROMPT,
+    page_call,
     page_content,
     parse_image_output,
     parse_page_output,
     parse_output,
+    text_call,
     user_message,
 )
 
@@ -74,15 +73,16 @@ class ClaudeExtractor:
         except anthropic.AnthropicError as exc:
             raise ExtractorUnavailable(f"Claude API not usable with model {self.model}: {type(exc).__name__}") from exc
 
-    def request(self, masked_text: str) -> dict[str, Any]:
+    def request(self, masked_text: str, context: FileContext | None = None) -> dict[str, Any]:
+        system, schema = text_call(context)
         request: dict[str, Any] = {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
             # The prompt is the same for every file, so after the first file it is read from the cache.
-            "system": [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": user_message(masked_text)}],
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": user_message(masked_text, context)}],
             "thinking": {"type": "adaptive"},
-            "output_config": {"effort": self.effort, "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
+            "output_config": {"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
         }
         if self.refusal_fallback and has_refusal_fallback(self.model):
             request.update(betas=[REFUSAL_FALLBACK_BETA], fallbacks="default")
@@ -104,16 +104,17 @@ class ClaudeExtractor:
             request.update(betas=[REFUSAL_FALLBACK_BETA], fallbacks="default")
         return request
 
-    def page_request(self, jpegs: list[bytes]) -> dict[str, Any]:
+    def page_request(self, jpegs: list[bytes], context: FileContext | None = None) -> dict[str, Any]:
         """The 'claude_page' mode: the identity page(s) with the NIK blacked out, at the text call's effort, since it
-        reads the same fields."""
+        reads the same fields; with `context`, the file name check too."""
+        system, schema = page_call(context)
         request: dict[str, Any] = {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
-            "system": [{"type": "text", "text": PAGE_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": page_content([jpeg_block(jpeg) for jpeg in jpegs])}],
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": page_content([jpeg_block(jpeg) for jpeg in jpegs], context)}],
             "thinking": {"type": "adaptive"},
-            "output_config": {"effort": self.effort, "format": {"type": "json_schema", "schema": PAGE_SCHEMA}},
+            "output_config": {"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
         }
         if self.refusal_fallback and has_refusal_fallback(self.model):
             request.update(betas=[REFUSAL_FALLBACK_BETA], fallbacks="default")
@@ -142,8 +143,8 @@ class ClaudeExtractor:
             raise ExtractorError("no_output", usage)
         return text, usage
 
-    def extract(self, masked_text: str) -> ExtractionResult:
-        text, usage = self._send(self.request(masked_text), "teks")
+    def extract(self, masked_text: str, context: FileContext | None = None) -> ExtractionResult:
+        text, usage = self._send(self.request(masked_text, context), "teks")
         try:
             answer = parse_output(text)
         except ExtractorError as exc:
@@ -160,8 +161,8 @@ class ClaudeExtractor:
         answer.usage = usage
         return answer
 
-    def read_page(self, jpegs: list[bytes]) -> ExtractionResult:
-        text, usage = self._send(self.page_request(jpegs), "halaman_identitas")
+    def read_page(self, jpegs: list[bytes], context: FileContext | None = None) -> ExtractionResult:
+        text, usage = self._send(self.page_request(jpegs, context), "halaman_identitas")
         try:
             answer = parse_page_output(text)
         except ExtractorError as exc:

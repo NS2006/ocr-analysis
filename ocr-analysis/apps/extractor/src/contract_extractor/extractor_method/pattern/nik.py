@@ -30,9 +30,13 @@ NEXT_LINE_LEAD = 4  # a value wrapped onto the next line starts within this many
 GENDER_WINDOW = 40  # after `jenis kelamin`
 SENTENCE_GENDER_WINDOW = 200  # before an NIK label in a sentence: `Budi, laki-laki, lahir di ..., pemegang NIK ...`
 
-# `NIK` (also OCR'd as `N1K`), `No. KTP`, `Nomor KTP`, `No. Induk Kependudukan`.
+# `NIK` (also OCR'd as `N1K`), `No. KTP`, `Nomor KTP`, `No. Induk Kependudukan`, and a bare `KTP` directly before a
+# number (`KTP : 3201...`, seen on real vendor contracts 2026-12-07). A bare `KTP` before words is not a label:
+# `Alamat sesuai KTP : Jl. ...`, `fotokopi KTP`.
 _LABEL = re.compile(
-    r"(?<![a-z])(?:n[i1l|!]k|no\.?\s*ktp|nomor\s*ktp|(?:no\.?|nomor)\s*induk\s*kependudukan)(?![a-z])", re.IGNORECASE
+    r"(?<![a-z])(?:n[i1l|!]k|no\.?\s*ktp|nomor\s*ktp|(?:no\.?|nomor)\s*induk\s*kependudukan"
+    r"|ktp(?=\s*[:;.]?\s*\|?\s*\d))(?![a-z])",
+    re.IGNORECASE,
 )
 _EXACT = re.compile(rf"(?<!\d)\d{{{NIK_DIGITS}}}(?!\d)")
 # Letters Tesseract returns for digits on scans. A run may hold one separator between characters, and a colon read

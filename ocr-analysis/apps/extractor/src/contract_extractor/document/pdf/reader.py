@@ -31,7 +31,8 @@ class DocumentRead:
     n_pages: int
     kinds: dict[int, PageKind] = field(default_factory=dict)
     issues: dict[int, str] = field(default_factory=dict)  # format issue per non-standard page, for the vendor note
-    # The pages read (see `read_pages`) when native; the other kinds need OCR, and the middle pages are never read.
+    # The first and last pages (see `read_pages`) when native; the other kinds need OCR. The pipeline reads the native
+    # middle pages itself, to score each as the signature page (`pipeline._select_and_read`).
     texts: list[PageText] = field(default_factory=list)
 
     @property
@@ -80,6 +81,20 @@ def _page_stats(page: pdfplumber.page.Page, number: int) -> PageStats:
         body_chars=sum(1 for c in page.chars if c["top"] >= band_top and c["bottom"] <= band_bottom),
         vector_segments=sum(vector_path(curve).segments for curve in page.curves) + len(page.lines),
     )
+
+
+def read_native_pages(source: PdfSource, numbers: list[int]) -> list[PageText]:
+    """The text layer of more native pages, in the order given: the middle pages, scored as the signature page and read
+    for a period or title the identity page leaves unread (pipeline `_select_and_read`, `_read_past_identity`)."""
+    if not numbers:
+        return []
+    with open_pdf(source) as pdf:
+        texts = []
+        for number in numbers:
+            page = pdf.pages[number - 1]
+            texts.append(_native_text(page, number))
+            page.close()
+        return texts
 
 
 def _native_text(page: pdfplumber.page.Page, number: int) -> PageText:

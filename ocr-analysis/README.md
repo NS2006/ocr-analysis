@@ -16,8 +16,13 @@ it has not been reviewed for go-live.
 
 ## How a contract is read
 
-1. **Two pages.** The PDF's first page is the identity page and its last page the signature page (owner rule
-   2026-11-10). Empty pages at either end are skipped, and the pages in between are never read.
+1. **Pages.** The PDF's first page is the identity page (owner rule 2026-11-10). The signature page is the page that
+   scores best as one, the last page on a tie (2026-12-07: real contracts sign on page 4 of 9 and 6 of 8, attachments
+   after). Every digital page is scored from its text layer; scanned pages before the last are read by OCR, from the
+   end backward and at most 3, only while no page scores as the signature page. Empty pages at either end are
+   skipped. The identity page's missing contract period or job title is looked for in the pages between (2026-12-07):
+   a digital page's text layer, and at most one scanned page.
+   A page that states the missing value is used for that value only, never for the NIK.
 2. **Text.** A digital page gives its text layer. A scan or photo is read on this machine by Tesseract. When
    Tesseract is unsure of the NIK, the position or a date, RapidOCR reads the page again, and the same value from
    both turns the cell green.
@@ -38,7 +43,8 @@ it has not been reviewed for go-live.
      the mentor) it gets the identity page as an image with the NIK blacked out (a native PDF's masked text instead,
      2026-11-18), and reads the name, dates and job title from it; the NIK and signature stay local. If the NIK can't be located, the image isn't sent.
    - With `CLAUDE_MODE=off`, nothing leaves the laptop.
-5. **Signature.** An ink check on the employee's block of the last page. A stroke check decides faint or partly
+5. **Signature.** An ink check on the employee's block of the signature page. The block may sit anywhere on the
+   page, also right under the closing paragraph with an attachment text below it (2026-12-07). A stroke check decides faint or partly
    hidden signatures. A signature on a meterai always crosses the stamp's edge, so no pen outside the stamp reads as
    unsigned, marked yellow. When the ink is close to the check's threshold the cell is yellow ("Kurang jelas"),
    unless Claude sees the same in the signature crop at 0.85 or more (owner decision 2026-11-16). On the two datasets

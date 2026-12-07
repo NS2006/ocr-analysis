@@ -155,6 +155,7 @@ def test_words_that_merely_start_like_an_id_label_are_kept():
     [
         "No. Induk Kependudukan : 3171O1234567OOO1",
         "Nomor Induk Kependudukan 3171 0123 456 7 0001",
+        "KTP : 3171O1234567OOO1",  # a bare KTP label, the digits broken by OCR
     ],
 )
 def test_long_form_nik_label_loses_its_whole_value(line):

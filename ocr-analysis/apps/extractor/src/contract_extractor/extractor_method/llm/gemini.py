@@ -15,10 +15,11 @@ from contract_extractor.extractor_method.llm.base import (
     ExtractionResult,
     ExtractorError,
     ExtractorUnavailable,
+    FileContext,
     ImageAnswer,
     ImageTask,
 )
-from contract_extractor.extractor_method.llm.prompt import OUTPUT_SCHEMA, SYSTEM_PROMPT, parse_output, user_message
+from contract_extractor.extractor_method.llm.prompt import parse_output, text_call, user_message
 
 _GOOGLE_ERRORS = (genai_errors.APIError, google_auth_errors.GoogleAuthError, httpx.HTTPError)
 
@@ -36,16 +37,17 @@ class GeminiVertexExtractor:
         except Exception as exc:  # google-auth raises its own hierarchy; only the type is reported
             raise ExtractorUnavailable(f"Vertex AI not usable with model {self.model}: {type(exc).__name__}") from exc
 
-    def extract(self, masked_text: str) -> ExtractionResult:
+    def extract(self, masked_text: str, context: FileContext | None = None) -> ExtractionResult:
+        system, schema = text_call(context)
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
+            system_instruction=system,
             response_mime_type="application/json",
-            response_json_schema=OUTPUT_SCHEMA,
+            response_json_schema=schema,
             temperature=0.0,
         )
         try:
             response = self.client.models.generate_content(
-                model=self.model, contents=user_message(masked_text), config=config
+                model=self.model, contents=user_message(masked_text, context), config=config
             )
         except _GOOGLE_ERRORS as exc:
             raise ExtractorError(f"api:{type(exc).__name__}") from exc
@@ -59,7 +61,7 @@ class GeminiVertexExtractor:
         """Crops are read by Claude only; the pipeline then keeps the local reading."""
         raise ExtractorError("image_unsupported")
 
-    def read_page(self, jpegs: list[bytes]) -> ExtractionResult:
+    def read_page(self, jpegs: list[bytes], context: FileContext | None = None) -> ExtractionResult:
         """The 'claude_page' mode is Claude only; the pipeline then reads the masked text instead."""
         raise ExtractorError("image_unsupported")
 

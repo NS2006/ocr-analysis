@@ -355,25 +355,6 @@
       <div class="legend">
         <span><span class="swatch flag" aria-hidden="true"></span>{t().job.legendYellow}</span>
         <span><span class="swatch" aria-hidden="true"></span>{t().job.legendWhite}</span>
-        <details>
-          <summary>{t().job.whenMatching}</summary>
-          <ul>
-            {#each job.mode === 'claude_page' ? t().job.rulesPage : job.mode === 'full_page' ? t().job.rulesFullPage : t().job.rules as rule, i (i)}
-              <li>
-                {#each rule.terms as term, n (n)}{n ? ` ${t().common.and} ` : ''}<strong>{term}</strong>{/each}{rule.text}
-              </li>
-            {/each}
-          </ul>
-          <p>
-            {job.mode === 'claude_page'
-              ? t().job.pageNote
-              : job.mode === 'full_page'
-                ? t().job.fullPageNote
-                : job.claude
-                  ? t().job.claudeNote
-                  : t().job.localNote}
-          </p>
-        </details>
       </div>
     </div>
 
@@ -719,21 +700,6 @@
   .swatch.flag {
     background: var(--check-fill);
     border-color: var(--check-border);
-  }
-  .legend details {
-    position: relative;
-  }
-  .legend summary {
-    cursor: pointer;
-    color: var(--blue-link);
-  }
-  .legend details[open] > :not(summary) {
-    color: var(--blue-text);
-  }
-  .legend details ul {
-    margin: var(--blue-space-2) 0 var(--blue-space-1);
-    padding-left: var(--blue-space-4);
-    max-width: 560px;
   }
   .chips {
     display: flex;

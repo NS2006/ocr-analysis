@@ -185,8 +185,13 @@ def test_native_pdf_selects_identity_and_signature_pages(tmp_path):
     assert result.log.p_ttd == 5
     assert REASON_IDENTITY_PAGE_NOT_FOUND not in result.log.alasan
     assert REASON_SIGNATURE_PAGE_NOT_FOUND not in result.log.alasan
-    assert result.log.halaman_sensitif == [1]  # the salary page 2 is never read
-    assert sorted(result.log.skor_halaman) == sorted(result.log.komponen_halaman) == [1, 5]  # nor any middle page
+    assert result.log.halaman_sensitif == [1, 2]  # page 2 is read locally to score it as the signature page
+    # Every native page is scored as the signature page from its text layer (owner 2026-12-07), locally; the last wins.
+    assert sorted(result.log.skor_halaman) == [1, 2, 3, 4, 5]
+    # This identity page names no title, so the same text layers are searched for one too; none names one, so none
+    # is kept.
+    assert {n: c for n, c in result.log.komponen_halaman.items() if n not in (1, 5)} == {n: ["text_layer"] for n in (2, 3, 4)}
+    assert result.log.halaman_tambahan == {}
     # Extractor off: the filename's name and period are confirmed by the document text, so every component is green
     # and only `allow_auto: false` holds the file back.
     assert (result.keputusan, result.flags) == (Decision.REVIEW, [FLAG_AUTO_DISABLED])
@@ -496,7 +501,7 @@ def test_p_id_text_from_failed_ocr_is_never_sent():
     assert result.log.pembaca is Reader.PATTERN  # read the local way instead
 
 
-def _llm_extract(answer, local_position=None, local_status=PositionStatus.MISSING, regex=None):
+def _llm_extract(answer, local_position=None, local_status=PositionStatus.MISSING, regex=None, claude_title=False):
     """Run the cloud part of Tahap 3 on a one-page source with a fake answer."""
     lines = ["Nama : Budi Santoso", "NIK : [REDACTED-ID]", "bekerja sebagai Staff Gudang di Cikarang",
              "berlaku mulai tanggal 1 Januari 2026 sampai dengan tanggal 31 Desember 2026"]
@@ -504,7 +509,9 @@ def _llm_extract(answer, local_position=None, local_status=PositionStatus.MISSIN
     result.log.posisi = PositionLog(status=local_status, sumber=PositionSource.LABEL if local_position else None)
     result.log.periode_regex = regex
     result.log.p_id = [1]
-    levels = pipeline._extract(result, "\n".join(lines), True, parse_filename(FILE), FakeExtractor(answer), [])
+    levels = pipeline._extract(
+        result, "\n".join(lines), True, parse_filename(FILE), FakeExtractor(answer), [], claude_title=claude_title
+    )
     return levels, result
 
 
@@ -538,6 +545,15 @@ def test_the_extractor_position_is_added_or_compared_with_the_local_reading():
 
     _, kept = _llm_extract(llm_answer(), local_position="Kasir")
     assert (kept.posisi, kept.log.posisi.cocok_llm) == ("Kasir", None)  # no title from the extractor: local stays
+
+
+def test_in_the_claude_page_mode_the_local_title_never_marks_claudes():
+    # Owner 2026-12-07: Claude alone judges the title; the patterns only find the page and fill a missing title.
+    title = dict(position="Staff Gudang", position_quote="bekerja sebagai Staff Gudang di Cikarang")
+    _, other = _llm_extract(llm_answer(**title), local_position="Kasir", claude_title=True)
+    assert (other.posisi, other.log.posisi.sumber, other.log.posisi.cocok_llm) == ("Staff Gudang", PositionSource.LLM, None)
+    _, kept = _llm_extract(llm_answer(), local_position="Kasir", claude_title=True)
+    assert kept.posisi == "Kasir"
 
 
 @pytest.mark.tesseract

@@ -241,10 +241,10 @@ describe('read by Claude', () => {
   test('the name and period are Claude\'s, not the regex\'s, and agree with the filename', () => {
     const row = toRow(claude(), STANDARD);
     expect(row.reader).toBe('claude');
-    // Claude confirms the filename's name belongs to the employee; the filename's spelling goes to the Excel.
+    // Claude confirms the filename's name belongs to the employee; the document's name is shown (owner 2026-12-07).
     expect(row.nameFromDocument).toBe('BUDI SANTOSO');
     expect(row.fields.name).toEqual({
-      value: 'Budi Santoso',
+      value: 'BUDI SANTOSO',
       check: null,
       basis: 'Sama dengan nama karyawan yang dibaca Claude dari dokumen',
     });
@@ -257,7 +257,7 @@ describe('read by Claude', () => {
     const other = toRow(claude({}, { validasi_nama_file: { nama: 'tidak_cocok' } }), STANDARD);
     expect(other.fields.name).toMatchObject({ value: 'BUDI SANTOSO', check: 'Nama file menyebut "Budi Santoso"' });
     const similar = toRow(claude({ nama_karyawan: 'Budi Sant0so' }, { validasi_nama_file: { nama: 'mirip' } }), STANDARD);
-    expect(similar.fields.name).toMatchObject({ value: 'Budi Santoso', check: 'Claude membaca "Budi Sant0so" di dokumen' });
+    expect(similar.fields.name).toMatchObject({ value: 'Budi Sant0so', check: 'Nama file menyebut "Budi Santoso"' });
     const unsure = toRow(claude({ confidence: { nama: 0.6, periode: 0.6 } }), STANDARD);
     expect(unsure.fields.name.check).toBe('Claude kurang yakin membaca nama karyawan');
     expect(unsure.fields.start).toMatchObject({ value: '2045-04-16', check: 'Claude kurang yakin membaca tanggal ini' });
@@ -397,7 +397,10 @@ describe('pattern checks and Claude helping', () => {
     ]);
     expect(row.fields.vendor.check).toBe('Claude membaca "PT Lain Jaya" sebagai perusahaan pemberi kerja');
     const same = toRow(withLog({ validasi_vendor: 'cocok', vendor_dari: 'llm' }, { vendor_dokumen: 'PT Contoh' }), FILENAME, 'PT Contoh');
-    expect(same.fields.vendor.basis).toBe('Sama dengan perusahaan pemberi kerja yang dibaca Claude');
+    // the full name the document prints is shown (owner 2026-12-07)
+    const full = toRow(withLog({ validasi_vendor: 'cocok', vendor_dari: 'llm' }, { vendor_dokumen: 'PT Contoh Jaya Abadi' }), FILENAME, 'PCJ');
+    expect([same.fields.vendor.value, full.fields.vendor.value]).toEqual(['PT Contoh', 'PT Contoh Jaya Abadi']);
+    expect(full.fields.vendor.basis).toBe('Nama lengkap dari dokumen; cocok dengan folder vendor "PCJ"');
     // printed on the page: the lookup decided, whatever Claude read
     const printed = toRow(withLog({ validasi_vendor: 'cocok', vendor_dari: 'teks' }, { vendor_dokumen: 'PT Lain' }), FILENAME, 'PT Contoh');
     expect([printed.vendorBasis, printed.fields.vendor.basis]).toEqual(['text', 'Tercetak di dokumen']);
@@ -544,7 +547,7 @@ describe('pattern checks and Claude helping', () => {
       { kind: 'signature', tokens: null },
     ]);
     expect(row.reader).toBe('claude');
-    expect(row.fields.name).toEqual({ value: 'Budi', check: null, basis: 'Sama dengan nama karyawan yang dibaca Claude dari dokumen' });
+    expect(row.fields.name).toEqual({ value: 'BUDI', check: null, basis: 'Sama dengan nama karyawan yang dibaca Claude dari dokumen' });
     expect([row.fields.start, row.fields.end].map((f) => [f.value, f.check])).toEqual([
       ['2045-04-16', null],
       ['2047-04-15', null],

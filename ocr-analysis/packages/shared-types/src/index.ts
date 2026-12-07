@@ -142,6 +142,8 @@ export interface ContractRow {
   vendorBasis: 'text' | 'claude' | null; // what decided vendorInDocument: the page text, or Claude's employer
   vendorFromDocument: string | null; // the employer company Claude read, after verification; null otherwise
   entityFromFilename: string | null; // ENTITAS, the part after the period in `Nama - Masa Kontrak - ENTITAS`
+  entityFromDocument?: string | null; // with the file name sent to Claude: the client or work location the document prints
+  entityMatch?: boolean | null; // the filename's ENTITAS against that; null: not compared
   nameFromFilename: string | null;
   nameFromDocument: string | null; // Claude's reading, as printed; null with the patterns or when it was not verified
   nameInDocument: boolean | null; // the filename's name is printed on the identity page; null when not checked

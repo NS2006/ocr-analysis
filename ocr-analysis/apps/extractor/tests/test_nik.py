@@ -43,9 +43,23 @@ def test_key_value_block_gives_the_nik_and_both_checks_agree():
     assert read.confidence == 1.0
 
 
-@pytest.mark.parametrize("label", ["NIK", "No. KTP", "Nomor KTP", "No. Induk Kependudukan", "Nomor Induk Kependudukan"])
+@pytest.mark.parametrize(
+    "label", ["NIK", "No. KTP", "Nomor KTP", "No. Induk Kependudukan", "Nomor Induk Kependudukan", "KTP", "NIK KTP"]
+)
 def test_every_label_form_is_read(label):
     assert find_nik(pages("Nama : Budi Santoso", f"{label} : {EMPLOYEE_NIK}")).nik == EMPLOYEE_NIK
+
+
+@pytest.mark.parametrize("line", [f"KTP {EMPLOYEE_NIK}", f"KTP: | {EMPLOYEE_NIK}", "KTP : 3199 9901 0190 0001"])
+def test_bare_ktp_label_before_a_number(line):
+    assert find_nik(pages("Nama : Budi Santoso", line)).nik == EMPLOYEE_NIK
+
+
+def test_bare_ktp_before_words_is_not_a_label():
+    # An address row naming the KTP, then the number on a row of its own with no label: still no NIK.
+    read = find_nik(pages("Nama : Budi Santoso", "Alamat sesuai KTP : Jl. Mawar No. 12", EMPLOYEE_NIK))
+    assert (read.nik, read.log.status) == (None, NikStatus.MISSING)
+    assert nik_spot(pages("Nama : Budi Santoso", "Alamat sesuai KTP : Jl. Mawar No. 12", f"NIK {EMPLOYEE_NIK}"))
 
 
 def test_nik_inside_a_sentence_is_checked_against_the_sentence():

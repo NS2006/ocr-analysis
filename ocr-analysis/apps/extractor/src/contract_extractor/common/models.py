@@ -182,6 +182,8 @@ class FileLog(BaseModel):
     ocr_conf: dict[int, float] = Field(default_factory=dict)
     ocr_cloud_dipakai: bool = False
     putaran_halaman: dict[int, int] = Field(default_factory=dict)  # page -> clockwise turn applied to a turned photo
+    # "periode"/"posisi" -> the page past the identity pages that field was read from (pipeline `_read_past_identity`).
+    halaman_tambahan: dict[str, int] = Field(default_factory=dict)
     periode_regex: RegexPeriod | None = None
     # The same regex on the second OCR's reading of the identity pages, when Tesseract's reading missed a date.
     periode_pembaca_kedua: RegexPeriod | None = None
@@ -193,6 +195,9 @@ class FileLog(BaseModel):
     posisi: PositionLog | None = None
     validasi_nama_file: dict[str, str] = Field(default_factory=dict)  # "nama"/"periode" -> cocok|mirip|tidak_cocok
     validasi_vendor: str | None = None  # cocok | tidak_cocok; null when no vendor folder was given or no page was read
+    # The file name's ENTITAS against the client or work location the document prints (cocok | tidak_cocok); null when
+    # either is missing or the file name was not sent to Claude.
+    validasi_entitas: str | None = None
     # What decided it: the folder's name looked up in the page text ("teks"), or the employer the extractor read ("llm").
     vendor_dari: Literal["teks", "llm"] | None = None
     tanda_tangan: SignatureLog | None = None
@@ -207,14 +212,27 @@ class FileLog(BaseModel):
     alasan: list[str] = Field(default_factory=list)
 
 
+class FilenameRead(BaseModel):
+    """The file name as Claude split it in the 'claude_page' mode (owner 2026-12-07): the file name's own values, which
+    the worker reports in place of the local parse (`worker.filename_reply`)."""
+
+    nama: str | None = None
+    tanggal_mulai: date | None = None
+    tanggal_selesai: date | None = None
+    entitas: str | None = None
+
+
 class FileResult(BaseModel):
     file: str
     nama_karyawan: str | None = None
+    nama_file: FilenameRead | None = None  # the file name as Claude read it; None when no file name check ran
     # Read locally from the raw P_id text and never part of the extractor payload. Exports mask it unless
     # `output.nik: full`; the website shows it masked by default.
     nik: str | None = None
     posisi: str | None = None  # the employee's job title, read locally from the P_id text
-    entitas: str | None = None  # from the filename `Nama - Masa Kontrak - ENTITAS`, as written; not in the document
+    entitas: str | None = None  # from the filename `Nama - Masa Kontrak - ENTITAS`, as written
+    # The 'claude_page' mode with the file name sent: the client or work location the document prints, as Claude read it.
+    entitas_dokumen: str | None = None
     vendor: str | None = None  # the vendor folder (`root/<vendor>/...`), as given; looked up in the document text
     vendor_dokumen: str | None = None  # with the extractor: the employer company it read, after verification
     tanggal_mulai: date | None = None
