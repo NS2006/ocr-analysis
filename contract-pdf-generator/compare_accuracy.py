@@ -308,6 +308,15 @@ class Truth:
             "entity": r.get("entitas"),
         }
 
+    def also_correct(self) -> dict[str, list[str]]:
+        """The same company written as the contract prints it, which the 'claude_page' mode shows once it matches the
+        folder or the filename (owner 2026-12-07): the vendor's full name, and the client the contract names."""
+        meta = self.record["meta"]
+        return {
+            "vendor": [meta["company"]],
+            "entity": [meta["client_in_contract"]] if meta.get("client_in_contract") else [],
+        }
+
 
 def load_truth(records: list[dict], forms: list[str], kelompok: str | None, limit: int | None) -> list[Truth]:
     truths = []
@@ -382,10 +391,14 @@ def score(truth: Truth, file: dict | None, niks: dict[str, str]) -> Scored:
     scored = Scored(truth, file, niks.get(truth.path))
     if scored.row is None:
         return scored
+    also = truth.also_correct()
     for key, expected in truth.expected().items():
         cell = scored.row["fields"][key]
         got = scored.nik if key == "nik" and cell["value"] else cell["value"]  # the row holds the masked NIK only
-        scored.cells[key] = {"expected": expected, "got": got, "verdict": verdict(key, expected, got),
+        result = verdict(key, expected, got)
+        if result == WRONG and any(verdict(key, other, got) == CORRECT for other in also.get(key, [])):
+            result = CORRECT
+        scored.cells[key] = {"expected": expected, "got": got, "verdict": result,
                              "flagged": cell["check"] is not None, "note": cell["check"] or cell["basis"] or ""}
     return scored
 

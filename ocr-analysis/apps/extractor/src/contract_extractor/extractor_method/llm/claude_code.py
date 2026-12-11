@@ -27,6 +27,7 @@ from contract_extractor.extractor_method.llm.base import (
     ExtractionResult,
     ExtractorError,
     ExtractorUnavailable,
+    FileContext,
     ImageAnswer,
     ImageTask,
 )
@@ -36,13 +37,12 @@ from contract_extractor.extractor_method.llm.prompt import (
     IMAGE_REQUEST,
     IMAGE_SCHEMAS,
     OUTPUT_SCHEMA,
-    PAGE_PROMPT,
-    PAGE_SCHEMA,
-    SYSTEM_PROMPT,
+    page_call,
     page_content,
     parse_image_output,
     parse_page_output,
     parse_output,
+    text_call,
     user_message,
 )
 
@@ -152,9 +152,9 @@ class ClaudeCodeExtractor:
         """An image cannot go in as plain text, so the crop goes in as one stream-json user message instead."""
         return _stream_json(self.argv(prompt_file, IMAGE_SCHEMAS[task], IMAGE_EFFORT))
 
-    def page_argv(self, prompt_file: Path) -> list[str]:
+    def page_argv(self, prompt_file: Path, schema: dict | None = None) -> list[str]:
         """The 'claude_page' mode's identity page, as one stream-json user message, at the text call's effort."""
-        return _stream_json(self.argv(prompt_file, PAGE_SCHEMA))
+        return _stream_json(self.argv(prompt_file, schema or page_call(None)[1]))
 
     def _call(self, system: str, argv_for: Callable[[Path], list[str]], stdin: str) -> tuple[int, str]:
         with tempfile.TemporaryDirectory(prefix="ce-") as tmp:
@@ -188,8 +188,9 @@ class ClaudeCodeExtractor:
             raise ExtractorError("no_output", usage)
         return structured, usage
 
-    def extract(self, masked_text: str) -> ExtractionResult:
-        code, out = self._call(SYSTEM_PROMPT, self.argv, user_message(masked_text))
+    def extract(self, masked_text: str, context: FileContext | None = None) -> ExtractionResult:
+        system, schema = text_call(context)
+        code, out = self._call(system, lambda prompt: self.argv(prompt, schema), user_message(masked_text, context))
         try:
             result = json.loads(out)
         except json.JSONDecodeError:
@@ -231,9 +232,10 @@ class ClaudeCodeExtractor:
         answer.usage = usage
         return answer
 
-    def read_page(self, jpegs: list[bytes]) -> ExtractionResult:
-        content = page_content([jpeg_block(jpeg) for jpeg in jpegs])
-        structured, usage = self._stream(PAGE_PROMPT, self.page_argv, content, "halaman_identitas")
+    def read_page(self, jpegs: list[bytes], context: FileContext | None = None) -> ExtractionResult:
+        system, schema = page_call(context)
+        content = page_content([jpeg_block(jpeg) for jpeg in jpegs], context)
+        structured, usage = self._stream(system, lambda prompt: self.page_argv(prompt, schema), content, "halaman_identitas")
         try:
             answer = parse_page_output(json.dumps(structured))
         except ExtractorError as exc:

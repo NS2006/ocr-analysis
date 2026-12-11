@@ -1,14 +1,16 @@
 """Tahap 1: P_id dan P_ttd (Bagian 8 PRD).
 
-Halaman pertama PDF selalu halaman identitas dan halaman terakhir selalu halaman tanda tangan (keputusan owner
-2026-11-10), jadi hanya dua halaman itu yang dibaca. Skor kata kunci dan zona penutup tidak lagi memilih halaman,
-hanya memeriksa bahwa kedua halaman itu memang terlihat seperti yang seharusnya. Skor memakai kehadiran kata kunci,
+Halaman pertama PDF selalu halaman identitas (keputusan owner 2026-11-10). Halaman tanda tangan adalah halaman dengan
+skor tanda tangan tertinggi di antara halaman yang dibaca setelahnya, halaman terakhir bila seri atau tidak ada yang
+lebih tinggi (keputusan owner 2026-12-07: kontrak asli bertanda tangan di halaman 4 dari 9, lampiran sesudahnya); blok
+tanda tangan boleh di mana saja di halaman, juga di atas teks lampiran. Skor memakai kehadiran kata kunci,
 bukan frekuensinya, karena `Pihak Pertama`/`Pihak Kedua` muncul berulang di isi pasal. Bobot dan ambang di bawah adalah
 nilai awal yang dikalibrasi di test set Fase 0.
 """
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -114,7 +116,7 @@ class PageSelection:
     p_id: list[int]
     p_ttd: int | None
     level: Level
-    sensitive_pages: list[int] = field(default_factory=list)  # among the two pages read
+    sensitive_pages: list[int] = field(default_factory=list)  # among the pages read
     scores: dict[int, PageScores] = field(default_factory=dict)
     # Without P_ttd: the last page, which is checked as the signature page all the same. A phone photo can lose the
     # employee's column to OCR, and with it the party label and the name, so its signature page scores under the
@@ -159,6 +161,11 @@ def _content_and_body(page: PageText) -> tuple[list[Line], list[Line]]:
     return lines, body
 
 
+def _has_roles(lines: list[Line]) -> bool:
+    text = "\n".join(l.text for l in lines)
+    return any(a.search(text) and b.search(text) for a, b in _ROLE_PAIRS)
+
+
 def _zone(lines: list[Line], body: list[Line]) -> list[Line]:
     if not body:
         return lines
@@ -169,7 +176,37 @@ def _zone(lines: list[Line], body: list[Line]) -> list[Line]:
         if _CLOSING.search(line.text) and len(body) - 1 - i <= CLOSING_MAX_TRAILING_BODY:
             zone_top = min(zone_top, line.top)
             break
-    return [l for l in lines if l.top >= zone_top - 0.5]
+    tail = [l for l in lines if l.top >= zone_top - 0.5]
+    if _has_roles(tail):
+        return tail
+    return _block_after_closing(lines, body) or tail
+
+
+def _block_after_closing(lines: list[Line], body: list[Line]) -> list[Line]:
+    """A signing block that is not at the end of the page (owner 2026-12-07: one vendor signs at the top of its last
+    page, under the closing paragraph, with a long attachment text below): a closing paragraph, then lines that are not
+    body text and name both parties, up to the next body paragraph. A block that opens the page counts too, for a
+    closing paragraph left on the page before. The last such block on the page wins; none, empty."""
+    body_ids = {id(l) for l in body}
+    found: list[Line] = []
+    opening = list(itertools.takewhile(lambda l: id(l) not in body_ids, lines))
+    if opening and _has_roles(opening):
+        found = opening
+    for k, line in enumerate(lines):
+        if id(line) not in body_ids or not _CLOSING.search(line.text):
+            continue
+        rest = lines[k + 1 :]
+        n = 0
+        while n < len(rest) and id(rest[n]) in body_ids:  # the rest of the closing paragraph
+            n += 1
+        block: list[Line] = []
+        for later in rest[n:]:
+            if id(later) in body_ids:
+                break
+            block.append(later)
+        if block and _has_roles(block):
+            found = [line, *rest[:n], *block]
+    return found
 
 
 def closing_zone(page: PageText) -> list[Line]:
@@ -259,20 +296,23 @@ def score_page(page: PageText, name_norm: str) -> PageScores:
 def select_pages(
     pages: list[PageText], n_pages: int, employee_name: str | None, blank: Collection[int] = ()
 ) -> PageSelection:
-    """Check the first page as the identity page and the last as the signature page (see `candidate_pages`); `pages`
-    may hold others, which are never scored. A first page that does not score as an identity page is not read
-    (nothing is sent either); a last page that does not score as a signature page is still checked, as a guess a
-    person confirms."""
+    """Check the first page as the identity page (see `candidate_pages`), and every other page in `pages` as the
+    signature page: the best-scoring one, the later on a tie. Real contracts sign before attachments (page 4 of 9, 6 of
+    8; owner 2026-12-07), so the last page is the signature page only while no page read before it scores higher. A
+    first page that does not score as an identity page is not read (nothing is sent either); without a page that
+    scores as a signature page the last page is still checked, as a guess a person confirms."""
     candidates = candidate_pages(n_pages, blank)
     if not candidates:
         return PageSelection(p_id=[], p_ttd=None, level=Level.RED)
     first, last = candidates[0], candidates[-1]
     name_norm = normalize_name(employee_name) if employee_name else ""
-    scores = {p.number: score_page(p, name_norm) for p in pages if p.number in candidates}
+    scores = {p.number: score_page(p, name_norm) for p in pages if first <= p.number <= last and p.number not in blank}
 
     id_score = scores[first].identity if first in scores else 0.0
-    ttd_score = scores[last].signature if last in scores else 0.0
-    p_ttd = last if ttd_score >= SIGNATURE_THRESHOLD else None
+    signing = [n for n in scores if n > first] or [n for n in scores if n == last]
+    best = max(signing, key=lambda n: (scores[n].signature, n), default=None)
+    ttd_score = scores[best].signature if best is not None else 0.0
+    p_ttd = best if ttd_score >= SIGNATURE_THRESHOLD else None
 
     level = worst(
         page_selection_level(id_score, IDENTITY_THRESHOLD, LEVEL_MARGIN),

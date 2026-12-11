@@ -1,5 +1,7 @@
 import pytest
 from helpers import (
+    BODY_FILLER,
+    CLOSING_LINE,
     IDENTITY_LINES,
     PERIOD_LINES,
     SALARY_LINES,
@@ -60,15 +62,39 @@ def test_party_labels_repeated_in_body_pages_do_not_score_as_a_signature_page():
         assert score_page(page, normalize_name(EMPLOYEE)).signature < SIGNATURE_THRESHOLD
 
 
-def test_the_middle_pages_are_never_scored():
-    assert sorted(select_pages(five_page_contract(), 5, EMPLOYEE).scores) == [1, 5]
+def test_every_page_read_is_scored():
+    assert sorted(select_pages(five_page_contract(), 5, EMPLOYEE).scores) == [1, 2, 3, 4, 5]
 
 
-def test_a_last_page_that_is_not_a_signature_page_is_checked_as_a_guess():
-    # An attachment after the signature page breaks the owner's rule (2026-11-10): a person confirms the last page.
+def test_an_attachment_after_the_signature_page_does_not_hide_it():
+    # Real contracts sign on page 4 of 9 and 6 of 8, attachments after (owner 2026-12-07; before, the last page was
+    # always the signature page and this was a guess).
     pages = [identity_page(), body_page(2), signature_page(3, 350.0), body_page(4, SALARY_LINES)]
     selection = select_pages(pages, 4, EMPLOYEE)
+    assert (selection.p_id, selection.p_ttd, selection.ttd_guess) == ([1], 3, None)
+
+
+def test_a_later_signed_page_wins_a_tie():
+    pages = [identity_page(), signature_page(2, 350.0), body_page(3), signature_page(4, 350.0)]
+    assert select_pages(pages, 4, EMPLOYEE).p_ttd == 4
+
+
+def test_without_a_signature_page_the_last_page_is_checked_as_a_guess():
+    pages = [identity_page(), body_page(2), body_page(3, SALARY_LINES), body_page(4)]
+    selection = select_pages(pages, 4, EMPLOYEE)
     assert (selection.p_id, selection.p_ttd, selection.ttd_guess, selection.level) == ([1], None, 4, Level.RED)
+
+
+def test_a_signing_block_above_an_attachment_text_is_found():
+    # One vendor signs at the top of its last page, right under the closing paragraph, with a long text below.
+    attachment = flow(["Lampiran Uraian Tugas", *([BODY_FILLER] * 14)], start_y=380.0)
+    page = page_text(5, flow([CLOSING_LINE]) + signature_rows(120.0)[1:] + attachment)
+    block = signature_block(page)
+    text = " ".join(line.text for line in block)
+    assert "PIHAK PERTAMA" in text and EMPLOYEE in text
+    assert all(line.top <= 380.0 for line in block)  # at most the attachment's heading, never its text
+    pages = [identity_page(), body_page(2), body_page(3), body_page(4), page]
+    assert select_pages(pages, 5, EMPLOYEE).p_ttd == 5
 
 
 def test_opening_dibuat_dan_ditandatangani_does_not_open_a_closing_zone_on_page_one():
@@ -205,7 +231,8 @@ def test_no_text_at_all_is_ambiguous_and_red():
 
 def test_sensitive_pages_are_flagged_among_the_pages_read():
     selection = select_pages(five_page_contract(), 5, EMPLOYEE)
-    assert selection.sensitive_pages == [1]  # the NIK digit run; the salary page 2 is never read
+    # The NIK digit run, and the salary page 2, now read locally to score it as the signature page (never sent).
+    assert selection.sensitive_pages == [1, 2]
 
 
 @pytest.mark.parametrize(

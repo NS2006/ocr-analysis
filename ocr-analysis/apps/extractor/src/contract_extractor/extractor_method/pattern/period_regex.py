@@ -73,6 +73,10 @@ _ANCHORS: list[tuple[re.Pattern[str], str]] = [
 # period word.
 _DASH_BETWEEN = re.compile(r"\s*(?:\([^()\d]{0,120}\)\s*)?[-–]\s*")
 _DASH_CONTEXT = _kw("periode", "jangka waktu", "berlangsung", "berlaku", "masa kontrak")
+# `Mulai dan Berakhir Tanggal : 01 Juli 2026 sd 30 September 2026` (a real vendor contract, 2026-12-07): a bare `sd`
+# joining two dates. Alone it is the school level `SD`, so it counts only between two dates that follow a period word
+# or an anchor; without this, both dates took `berakhir` as their anchor and the period read as a conflict.
+_SD_BETWEEN = re.compile(r"\s*sd\.?\s*", re.IGNORECASE)
 _BIRTH = re.compile(r"lahir", re.IGNORECASE)  # also matches `kelahiran`
 _NAME_LABEL = re.compile(r"^\s*(?:\d+[.)]\s*)?nama\s*:", re.IGNORECASE | re.MULTILINE)
 
@@ -108,14 +112,20 @@ def _dates(text: str) -> list[_DateHit]:
     return sorted(hits, key=lambda h: h.start)
 
 
-def _dash_roles(dates: list[_DateHit], text: str) -> dict[int, str]:
-    """Roles of dates in a `date - date` pair that follows a period word, by index in `dates`."""
+def _dash_roles(dates: list[_DateHit], text: str, anchors: list[_Anchor]) -> dict[int, str]:
+    """Roles of dates in a `date - date` pair that follows a period word, or a `date sd date` pair that follows a
+    period word or an anchor, by index in `dates`."""
     context_ends = [m.end() for m in _DASH_CONTEXT.finditer(text)]
+    anchor_ends = context_ends + [a.end for a in anchors]
     roles: dict[int, str] = {}
     for i, (first, second) in enumerate(zip(dates, dates[1:])):
-        if not _DASH_BETWEEN.fullmatch(text, first.end, second.start):
+        if _DASH_BETWEEN.fullmatch(text, first.end, second.start):
+            ends = context_ends
+        elif _SD_BETWEEN.fullmatch(text, first.end, second.start):
+            ends = anchor_ends
+        else:
             continue
-        if any(end <= first.start <= end + ANCHOR_WINDOW for end in context_ends):
+        if any(end <= first.start <= end + ANCHOR_WINDOW for end in ends):
             roles[i], roles[i + 1] = _START, _END
     return roles
 
@@ -185,7 +195,7 @@ def find_period(text: str) -> RegexPeriod:
     anchors = [_Anchor(m.end(), role) for pattern, role in _ANCHORS for m in pattern.finditer(text)]
 
     dates = _dates(text)
-    dash_roles = _dash_roles(dates, text)
+    dash_roles = _dash_roles(dates, text, anchors)
     starts: list[date] = []
     ends: list[date] = []
     for i, hit in enumerate(dates):

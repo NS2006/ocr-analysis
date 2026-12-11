@@ -96,15 +96,18 @@ class PageReader:
         self.pages: list[list[bytes]] = []
         self.texts: list[str] = []
         self.crops: list[str] = []
+        self.contexts: list = []  # the FileContext sent with each page or text call, None without one
 
-    def read_page(self, jpegs):
+    def read_page(self, jpegs, context=None):
         self.pages.append(jpegs)
+        self.contexts.append(context)
         if self.error:
             raise self.error
         return self.answer
 
-    def extract(self, masked_text):
+    def extract(self, masked_text, context=None):
         self.texts.append(masked_text)
+        self.contexts.append(context)
         if self.text_answer is None:
             raise ExtractorError("not_in_this_test")
         return self.text_answer

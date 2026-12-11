@@ -35,7 +35,8 @@ _ID_VALUE = re.compile(
 )
 # A NIK inside a sentence (`pemegang NIK 3171O1234567OOO1, bertempat ...`): the value up to the next comma goes,
 # for the same reason as above. Only values holding digits count, so `NIK dan alamat` is left alone.
-_ID_IN_SENTENCE = re.compile(rf"(?<![a-z])((?:{_ID_LABEL})(?![a-z])\s*[:.]?\s*)([^,;\n]{{1,30}})", re.IGNORECASE)
+# A bare `KTP` counts here too (`KTP : 3201...`), since a value without enough digits is left alone.
+_ID_IN_SENTENCE = re.compile(rf"(?<![a-z])((?:{_ID_LABEL}|ktp)(?![a-z])\s*[:.]?\s*)([^,;\n]{{1,30}})", re.IGNORECASE)
 _MIN_ID_DIGITS = 4
 _PLACEHOLDER = "\x00"
 
@@ -121,6 +122,18 @@ def mask_text(text: str) -> MaskResult:
     result.text = _ID_IN_SENTENCE.sub(redact_id_in_sentence, masked)
     assert_no_leak(result.text)
     return result
+
+
+_ANY_NUMBER = re.compile(r"\d+")
+NUMBER_MASK = "[ANGKA]"
+
+
+def mask_all_numbers(text: str) -> str:
+    """`mask_text`, then every number left, dates included: for a page sent only for a name (the client or work
+    location, owner 2026-12-07), which needs no figure and may hold the salary. Raises MaskLeakError as `mask_text`."""
+    masked = _ANY_NUMBER.sub(NUMBER_MASK, mask_text(text).text)
+    assert not any(ch.isdecimal() for ch in masked)
+    return masked
 
 
 def mask_pages(pages: list[str], max_chars_per_page: int) -> MaskResult:

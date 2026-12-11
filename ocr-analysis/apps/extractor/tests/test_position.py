@@ -45,10 +45,35 @@ def test_the_company_signatory_title_is_never_the_position():
         ["Para Pihak sepakat dengan ketentuan sebagai berikut:", "PIHAK KEDUA wajib melaksanakan tugas sebagai berikut:"],
         ["Andi Wijaya, dalam jabatannya sebagai Direktur, bertindak untuk dan atas nama PT Contoh Sejahtera."],
         ["PIHAK KEDUA wajib menyelesaikan pekerjaan sebagai berikut:"],
+        # the signatory introduced by `diwakili oleh`, with `bertindak` too far after the title to tell
+        ["Dalam Perjanjian ini diwakili oleh Andi Wijaya dalam jabatannya sebagai HR Department, oleh dan",
+         "karenanya sah dan berwenang untuk bertindak untuk dan atas nama PT Contoh Sejahtera."],
+        # a party block's `Posisi` row with no personal row is the company's
+        ["Nama : Andi Wijaya", "Posisi : HR Manager", "Alamat : Jl. Sudirman No. 1, Jakarta"],
+        ["PIHAK KEDUA dipekerjakan sebagai tenaga alih daya pada PT Klien Makmur."],
     ],
 )
 def test_lines_that_only_look_like_a_position_give_none(lines):
     assert find_position(pages(*lines)).posisi is None
+
+
+def test_a_numbered_posisi_row_outside_any_party_block_is_the_position():
+    read = find_position(
+        pages(
+            *COMPANY_LINES,
+            "Perusahaan menempatkan Karyawan di lokasi kerja Perusahaan Klien dengan kondisi sebagai berikut:",
+            "a. Posisi Kerja : Kasir",
+            "b. Lokasi Kerja : Gudang Cikarang",
+        )
+    )
+    assert (read.posisi, read.log.sumber) == ("Kasir", PositionSource.LABEL)
+
+
+def test_the_title_after_sebagai_tenaga_colon_on_the_next_line():
+    read = find_position(
+        pages("Pihak Kedua akan melakukan pekerjaan-pekerjaan sebagai tenaga :", "Kasir, dengan tugas dan tanggung jawab:")
+    )
+    assert (read.posisi, read.log.sumber) == ("Kasir", PositionSource.SENTENCE)
 
 
 @pytest.mark.parametrize(
@@ -62,6 +87,7 @@ def test_lines_that_only_look_like_a_position_give_none(lines):
         "PEKERJA bertanggung jawab penuh atas pelaksanaan pekerjaan sebagai Kasir sesuai uraian tugas yang ditetapkan.",
         "PERUSAHAAN mempekerjakan PEKERJA sebagai Kasir ditempatkan pada PT Klien Makmur.",  # OCR dropped `yang`
         "KARYAWAN wajib melaksanakan tugas sebagai Kasir-dengan penuh tanggung jawab.",  # OCR glued the next word
+        "PIHAK KEDUA wajib menjalankan tugasnya sebagai Kasir dengan sebaik-baiknya.",
     ],
 )
 def test_placement_sentence_gives_the_position(line):

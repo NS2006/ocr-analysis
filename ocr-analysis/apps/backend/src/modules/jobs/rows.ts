@@ -184,6 +184,8 @@ export function toRow(result: ExtractorFileResult, filename: ParsedFilename, ven
     vendorBasis: VENDOR_BASIS[result.log.vendor_dari ?? ''] ?? null,
     vendorFromDocument: result.vendor_dokumen?.trim() || null,
     entityFromFilename: filename.entity?.trim() || null,
+    entityFromDocument: result.entitas_dokumen?.trim() || null,
+    entityMatch: VENDOR_CHECK[result.log.validasi_entitas ?? ''] ?? null,
     nameFromFilename: filename.name || null,
     nameFromDocument: reader === 'claude' && docName ? docName : null,
     nameInDocument: NAME_CHECK[nameCheck ?? ''] ?? null,

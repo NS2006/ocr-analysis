@@ -292,48 +292,6 @@ export const en: Messages = {
     search: 'Search by employee name or file name',
     legendYellow: 'Yellow: compare with the PDF',
     legendWhite: 'White: read and matching',
-    whenMatching: 'When does a value count as matching?',
-    rulesFullPage: [
-      { terms: ['Name', 'contract period'], text: ': Claude read them with confidence and they match the filename.' },
-      {
-        terms: ['NIK'],
-        text: ': Claude read it with confidence and it matches the birth date and gender printed on the first page.',
-      },
-      { terms: ['Position'], text: ': Claude read it with confidence.' },
-      { terms: ['Signature'], text: ': Claude is sure it is there, or sure the space is empty, on the last page.' },
-    ],
-    fullPageNote:
-      'Whole pages (old trial): the first and last page of every PDF went to Claude whole and unmasked, including name, NIK, address and birth date. No other page was read, so data found only on the pages in between was not read. This mode can no longer run.',
-    rulesPage: [
-      {
-        terms: ['Name', 'contract period'],
-        text: ': Claude read them with confidence from the identity page image and they match the filename.',
-      },
-      {
-        terms: ['NIK'],
-        text: ": read on this laptop and matches the birth date and gender in the contract, comes from the PDF's digital text, or both OCR engines or this laptop and Claude read the same digits.",
-      },
-      { terms: ['Position'], text: ': Claude read it with confidence from the identity page image.' },
-      { terms: ['Signature'], text: ": clearly there, or clearly empty, above the employee's name." },
-    ],
-    pageNote:
-      'Claude reads page: Claude receives the identity page as an image with the NIK blacked out and reads the name, contract dates, position and employer; the name, address and birth date on that page are sent too. The NIK and signature are read on this laptop; a crop of the NIK line or the signature area goes to Claude only as With OCR does. When the NIK cannot be found to black it out, the image is not sent and that PDF is read from the masked text.',
-    rules: [
-      {
-        terms: ['Name'],
-        text: ': the name in the filename is printed on the identity page or, when the text patterns cannot find it, matches the employee name Claude read.',
-      },
-      {
-        terms: ['NIK'],
-        text: ": matches the birth date and gender in the contract, comes from the PDF's digital text, or this laptop and Claude read the same digits.",
-      },
-      { terms: ['Position'], text: ': written on the identity page and clearly read.' },
-      { terms: ['Contract period'], text: ': the dates in the document match the dates in the filename.' },
-      { terms: ['Signature'], text: ": clearly there, or clearly empty, above the employee's name." },
-    ],
-    claudeNote:
-      'Claude receives only the masked text of the identity page, a crop of the NIK line when the check on this laptop is unsure, and a crop of the signature area (every scan and photo, or a text PDF that is unsure); never a whole page. This laptop checks every answer again: a value not written in the document is dropped, and the NIK must match the birth date and gender.',
-    localNote: 'Everything is read on this laptop; nothing from the contracts is sent out.',
     chips: 'Filter by field to check',
     yellowFields: 'Yellow fields:',
     allFields: 'All fields',

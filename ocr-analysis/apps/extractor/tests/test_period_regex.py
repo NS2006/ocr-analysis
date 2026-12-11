@@ -105,6 +105,22 @@ def test_school_level_sd_is_not_a_range_word():
     assert period("Pendidikan terakhir : SD 1 Juli 2010.") == RegexPeriod()
 
 
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "b. Mulai dan Berakhir Tanggal : 01 Juli 2026 sd 30 September 2026",
+        "a. Jangka Waktu : 3 (tiga) bulan\nb. Mulai dan Berakhir Tanggal : 01 Juli 2026 sd. 30 September 2026",
+    ],
+)
+def test_bare_sd_between_two_dates_after_an_anchor_is_a_range(clause):
+    found = period(clause)
+    assert (found.tanggal_mulai, found.tanggal_selesai, found.ambigu) == (date(2026, 7, 1), date(2026, 9, 30), False)
+
+
+def test_bare_sd_between_two_dates_without_an_anchor_is_ignored():
+    assert period("Lulus SD 1 Juli 2010 sd 30 Juni 2016.") == RegexPeriod()
+
+
 def test_two_digit_years_are_never_read_from_document_text():
     assert period("dimulai 1 Januari 26 sampai dengan 31/12/26.") == RegexPeriod()
 

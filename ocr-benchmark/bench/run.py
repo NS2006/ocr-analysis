@@ -187,9 +187,8 @@ class _Timed:
 
 
 def _one(item: tuple[str, str]) -> dict:
-    from contract_extractor.extractor_method.pattern.filename import parse_filename
     from contract_extractor.pipeline import process_file
-    from contract_extractor.worker import parsed_filename_json
+    from contract_extractor.worker import filename_reply
 
     name, vendor = item
     engine: _Timed = _state["engine"]
@@ -213,7 +212,8 @@ def _one(item: tuple[str, str]) -> dict:
             result = process_file(
                 PDF_DIR / name, _state["settings"], _state["runner"], _state.get("extractor"), vendor, _state["page_image"]
             )
-        reply = {"result": result.model_dump(mode="json"), "filename": parsed_filename_json(parse_filename(name))}
+        # As the website's worker: Claude's split of the file name in the 'claude_page' mode, else the local parse.
+        reply = {"result": result.model_dump(mode="json"), "filename": filename_reply(result, name)}
     except Exception as exc:  # noqa: BLE001 - one contract failing is a result, not the end of the run
         error = f"{type(exc).__name__}: {str(exc)[:200]}"
     seconds = time.perf_counter() - started

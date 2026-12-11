@@ -15,6 +15,7 @@ export interface ExtractorFileResult {
   nik?: string | null; // full NIK, kept in backend memory only; never logged, never sent in a job view
   posisi?: string | null;
   vendor_dokumen?: string | null; // with Claude: the employer company it read, after verification
+  entitas_dokumen?: string | null; // with the file name sent to Claude: the client or work location the document prints
   confidence?: Record<string, number>;
   status_ttd: SignatureStatus | null;
   keputusan: Decision;
@@ -55,6 +56,7 @@ export interface ExtractorFileResult {
       periode_dari?: 'pembaca_kedua'; // the second OCR's reading completed a period Tesseract's text left a date of unread
     };
     validasi_vendor?: 'cocok' | 'tidak_cocok' | null; // the vendor folder against the document; null: not checked
+    validasi_entitas?: 'cocok' | 'tidak_cocok' | null; // the filename's ENTITAS against the document; null: not checked
     vendor_dari?: 'teks' | 'llm' | null; // what decided it: the page text, or the employer Claude read
     alasan: string[];
   };

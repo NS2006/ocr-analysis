@@ -2,6 +2,7 @@
 
 # Real contracts with personal data (names, NIK): never commit
 **/Contract Example/
+**/Real Contract Example/
 **/sample/
 
 # Generated data: synthetic NIKs and names, large files

@@ -287,48 +287,6 @@ export const id = {
     search: 'Cari nama karyawan atau nama file',
     legendYellow: 'Kuning: cocokkan dengan PDF',
     legendWhite: 'Putih: terbaca dan cocok',
-    whenMatching: 'Kapan nilai dianggap cocok?',
-    rulesFullPage: [
-      { terms: ['Nama', 'masa kontrak'], text: ': dibaca Claude dengan yakin dan sama dengan nama file.' },
-      {
-        terms: ['NIK'],
-        text: ': dibaca Claude dengan yakin dan cocok dengan tanggal lahir dan jenis kelamin yang tercetak di halaman pertama.',
-      },
-      { terms: ['Posisi'], text: ': dibaca Claude dengan yakin.' },
-      { terms: ['Tanda tangan'], text: ': Claude yakin ada atau yakin kosong di halaman terakhir.' },
-    ],
-    fullPageNote:
-      'Halaman utuh (uji lama): halaman pertama dan terakhir setiap PDF dikirim utuh ke Claude tanpa disamarkan, termasuk nama, NIK, alamat, dan tanggal lahir. Halaman lain tidak dibaca, jadi data yang hanya ada di halaman tengah tidak terbaca. Cara ini tidak bisa dijalankan lagi.',
-    rulesPage: [
-      {
-        terms: ['Nama', 'masa kontrak'],
-        text: ': dibaca Claude dengan yakin dari gambar halaman identitas dan sama dengan nama file.',
-      },
-      {
-        terms: ['NIK'],
-        text: ': dibaca di laptop ini dan cocok dengan tanggal lahir dan jenis kelamin di kontrak, diambil dari teks digital PDF, atau dibaca sama oleh dua mesin OCR atau oleh laptop ini dan Claude.',
-      },
-      { terms: ['Posisi'], text: ': dibaca Claude dengan yakin dari gambar halaman identitas.' },
-      { terms: ['Tanda tangan'], text: ': jelas ada atau jelas kosong di atas nama karyawan.' },
-    ],
-    pageNote:
-      'Claude baca halaman: Claude menerima gambar halaman identitas dengan NIK ditutup, lalu membaca nama, tanggal kontrak, posisi, dan perusahaan pemberi kerja; nama, alamat, dan tanggal lahir di halaman itu ikut terkirim. NIK dan tanda tangan dibaca di laptop ini; potongan baris NIK atau area tanda tangan ke Claude hanya seperti pada Dengan OCR. Bila NIK tidak ditemukan untuk ditutup, gambar tidak dikirim dan PDF itu dibaca lewat teks yang sudah disamarkan.',
-    rules: [
-      {
-        terms: ['Nama'],
-        text: ': nama di nama file tercetak di halaman identitas, atau, bila pola teks tidak menemukannya, sama dengan nama karyawan yang dibaca Claude.',
-      },
-      {
-        terms: ['NIK'],
-        text: ': cocok dengan tanggal lahir dan jenis kelamin di kontrak, diambil dari teks digital PDF, atau dibaca sama oleh laptop ini dan Claude.',
-      },
-      { terms: ['Posisi'], text: ': tertulis di halaman identitas dan terbaca jelas.' },
-      { terms: ['Masa kontrak'], text: ': tanggal di dokumen sama dengan tanggal di nama file.' },
-      { terms: ['Tanda tangan'], text: ': jelas ada atau jelas kosong di atas nama karyawan.' },
-    ],
-    claudeNote:
-      'Claude hanya menerima teks halaman identitas yang sudah disamarkan, potongan gambar baris NIK bila pemeriksaan di laptop ini ragu, dan potongan area tanda tangan (setiap scan dan foto, atau PDF teks yang ragu); tidak pernah satu halaman utuh. Setiap jawabannya dicek ulang di laptop ini: nilai yang tidak tertulis di dokumen dibuang, dan NIK harus cocok dengan tanggal lahir dan jenis kelamin.',
-    localNote: 'Semua dibaca di laptop ini; tidak ada isi kontrak yang dikirim keluar.',
     chips: 'Saring menurut kolom yang perlu dicek',
     yellowFields: 'Kolom kuning:',
     allFields: 'Semua kolom',

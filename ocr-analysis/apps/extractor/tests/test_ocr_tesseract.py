@@ -65,8 +65,14 @@ def test_scanned_contract_end_to_end(ocr_runner, scanned_contract):
     assert result.log.ocr_p_id == "tesseract"
     assert result.log.ocr_conf[1] >= 0.8
 
-    # Data-minimization proof: only P_id and P_ttd were read; the middle pages never were.
-    assert result.log.komponen_halaman == {1: ["tesseract@300dpi"], 5: ["tesseract@300dpi", "signature@300dpi"]}
+    # Data-minimization proof: P_id and P_ttd were read, and, since this identity page names no title, only the first
+    # middle page was OCR'd to look for one (EXTRA_SCAN_PAGES); it names none, so it is not kept.
+    assert result.log.komponen_halaman == {
+        1: ["tesseract@300dpi"],
+        2: ["tesseract@300dpi"],
+        5: ["tesseract@300dpi", "signature@300dpi"],
+    }
+    assert result.log.halaman_tambahan == {}
 
     # Tahap 4 on the scan: nobody signed this synthetic contract.
     assert result.status_ttd is SignatureStatus.UNSIGNED

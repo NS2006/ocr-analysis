@@ -26,10 +26,11 @@ import logging
 from typing import Any, BinaryIO
 
 from contract_extractor.common.config import Settings
+from contract_extractor.common.models import FileResult
 from contract_extractor.extractor_method.llm.base import Extractor
 from contract_extractor.document.ocr.engine import OcrRunner
 from contract_extractor.pipeline import process_bytes
-from contract_extractor.extractor_method.pattern.filename import ParsedFilename, parse_filename
+from contract_extractor.extractor_method.pattern.filename import FLAG_UNPARSED, ParsedFilename, parse_filename
 
 MODE_OCR, MODE_CLAUDE_PAGE = "ocr", "claude_page"
 
@@ -106,6 +107,22 @@ def parsed_filename_json(parsed: ParsedFilename) -> dict[str, Any]:
     }
 
 
+def filename_reply(result: FileResult, filename: str) -> dict[str, Any]:
+    """The file name as the website should read it: Claude's split in the 'claude_page' mode (owner 2026-12-07), which
+    handles every vendor's format, else the local parse of `Nama - Masa Kontrak - ENTITAS`."""
+    read = result.nama_file
+    if read is None:
+        return parsed_filename_json(parse_filename(filename))
+    return {
+        "name": read.nama or "",
+        "start": read.tanggal_mulai.isoformat() if read.tanggal_mulai else None,
+        "end": read.tanggal_selesai.isoformat() if read.tanggal_selesai else None,
+        "duration_months": None,
+        "entity": read.entitas,
+        "flags": [] if read.nama else [FLAG_UNPARSED],
+    }
+
+
 def serve(
     stdin: BinaryIO, stdout: BinaryIO, settings: Settings, ocr: OcrRunner | None, extractor: Extractor | None
 ) -> int:
@@ -140,7 +157,7 @@ def serve(
                 "id": request_id,
                 "ok": True,
                 "result": result.model_dump(mode="json"),
-                "filename": parsed_filename_json(parse_filename(filename)),
+                "filename": filename_reply(result, filename),
             },
         )
         served += 1

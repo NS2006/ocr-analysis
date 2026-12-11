@@ -52,9 +52,22 @@ What the benchmark showed:
   [ocr-benchmark/results/comparison.txt](ocr-benchmark/results/comparison.txt) and the cost table
   [ocr-benchmark/results/cost-comparison.png](ocr-benchmark/results/cost-comparison.png).
 
+**First check on real contracts (December 2026, owner's one-time permission, 12 contracts from 4 vendors,
+approach 2).** No wrong value went unmarked, but several fields were missing. Real contracts:
+- print the NIK after a plain `KTP :`;
+- state the period or job title past the first page;
+- write the period as `01 Juli 2026 sd 30 September 2026`;
+- name their files differently from `Nama - Masa Kontrak - ENTITAS`.
+
+The first three are fixed (2026-12-07), and so is the signature page that is not the last page. With Claude off, the reader now finds all 12 NIKs, periods and job titles.
+Still open:
+- a more tolerant filename parser;
+- vendor abbreviations;
+- ENTITAS from the document.
+
 Next:
-1. Choose the approach for the website.
-2. Check on real contracts, after approval.
+1. Choose the approach for the website (approach 2 is assumed for the real version).
+2. Fix the open points above, then check on more real contracts, after approval.
 3. Before anyone else uses it:
    - complete the go-live dossier, `ocr-analysis/PROJECT.md`, including GRC approval for sending the masked identity
      page to Claude;
