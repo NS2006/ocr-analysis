@@ -26,21 +26,15 @@ import { errorLabel, reasonLabel } from '../src/utils/labels.ts';
 import { matches, nextSort, selectionLabel, sortFiles, sortFolders } from '../src/utils/listing.ts';
 import {
   claudeHint,
+  claudeReads,
   flowLabel,
-  MODES,
   modeLabel,
   callsLabel,
-  claudeConsent,
-  claudeNotice,
   flowDescription,
   jobFlowLabel,
-  loadMode,
-  pageBlocked,
   pageConsent,
   pageDescription,
-  pageFlow,
   pageNotice,
-  saveMode,
 } from '../src/utils/claude.ts';
 import { HISTORY_HREF, USERS_HREF, filePath, folderHref, historyHref, jobHref, parseRoute } from '../src/utils/routes.ts';
 import {
@@ -147,13 +141,23 @@ describe('labels', () => {
 });
 
 describe('reading flow', () => {
-  test('one flow: the patterns, with Claude helping when the backend has it', () => {
-    expect([flowLabel('on'), flowLabel('off')]).toEqual(['Pola teks + Claude', 'Pola teks']);
-    expect(flowDescription('on')).toContain('potongan gambar baris NIK');
-    expect(flowDescription('on')).toContain('hanya bila nama, periode, posisi, atau vendor belum bisa dipastikan');
+  test('one flow (owner 2026-12-10): Claude reads the identity page when it is on, else everything is read locally', () => {
+    expect([claudeReads('on'), claudeReads('starting'), claudeReads('off'), claudeReads('unavailable'), claudeReads(null)]).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
+    expect(flowLabel('on')).toContain('NIK ditutup');
+    expect(flowLabel('starting')).toBe(flowLabel('on'));
+    expect([flowLabel('off'), flowLabel(null), flowLabel('unavailable')]).toEqual([
+      'Pola teks',
+      'Pola teks',
+      'Pola teks (Claude tidak tersedia)',
+    ]);
+    expect(flowDescription()).not.toContain('Claude');
     expect(reasonLabel('extractor_not_needed')).toContain('tidak dikirim ke Claude');
-    expect(flowDescription('off')).not.toContain('Claude');
-    expect(flowDescription(null)).toBe(flowDescription('off'));
     expect(claudeHint('unavailable')).toContain('pola teks saja');
     expect(claudeHint('on')).toBeNull();
   });
@@ -164,42 +168,38 @@ describe('reading flow', () => {
       'teks halaman identitas (11.510 token), potongan baris NIK, potongan area tanda tangan',
     );
     expect(callsLabel([])).toBe('');
-    expect([jobFlowLabel(true), jobFlowLabel(false)]).toEqual(['dibantu Claude', 'pola teks saja']);
+    expect([jobFlowLabel(true, 'ocr'), jobFlowLabel(false, 'ocr')]).toEqual(['dibantu Claude', 'pola teks saja']); // old runs
     expect(callsLabel([{ kind: 'page', tokens: null }])).toBe('halaman identitas (NIK ditutup)');
     expect(callsLabel([{ kind: 'pages', tokens: null }])).toBe('halaman pertama dan terakhir utuh'); // old trial runs
   });
 });
 
 describe('read mode', () => {
-  test('the OCR mode comes first and is what a new tab starts with; the old no-OCR trial cannot be picked', () => {
-    expect(MODES).toEqual(['ocr', 'claude_page']);
-    expect([modeLabel('ocr'), modeLabel('claude_page')]).toEqual(['Dengan OCR', 'Claude baca halaman']);
-    saveMode('claude_page'); // no session storage under bun test: nothing is kept, and nothing throws
-    expect(loadMode()).toBe('ocr');
-    expect(jobFlowLabel(true, 'claude_page')).toBe('Claude baca halaman identitas');
+  test('saved runs keep the label of the mode they read in, the modes that can no longer start included', () => {
+    expect([jobFlowLabel(true, 'claude_page'), jobFlowLabel(false, 'claude_page')]).toEqual([
+      'Claude baca halaman identitas',
+      'pola teks saja', // a run while Claude was off read everything locally
+    ]);
+    expect([modeLabel('ocr'), modeLabel('claude_page')]).toEqual(['Dengan OCR (lama)', 'Claude baca halaman']);
     expect(jobFlowLabel(true, 'ocr')).toBe('dibantu Claude');
-    // runs of the old trial keep a label of their own in the history
     expect([modeLabel('full_page'), jobFlowLabel(true, 'full_page')]).toEqual(['Halaman utuh (uji lama)', 'halaman utuh ke Claude (uji lama)']);
-    expect(MODE_OPTIONS).toEqual(['ocr', 'claude_page', 'full_page']);
+    expect(MODE_OPTIONS).toEqual(['ocr', 'claude_page', 'full_page']); // every saved run stays findable
   });
 
-  test('Claude reading the page says the NIK is blacked out and what still goes, and needs Claude ready', () => {
+  test('Claude reading the page says the NIK is blacked out and what still goes', () => {
     const consent = pageConsent(3);
     for (const part of ['Dari 3 PDF', 'halaman identitas', 'NIK ditutup', 'alamat', 'tanggal lahir', 'biaya']) {
       expect(consent).toContain(part);
     }
     expect(consent).not.toContain('UTUH');
+    expect(consent).not.toContain('Dengan OCR');
     expect(pageDescription()).toContain('tidak dikirim'); // an unlocated NIK keeps the image on this laptop
-    expect(pageFlow()).toContain('NIK ditutup');
-    expect(pageBlocked('on')).toBeNull();
-    expect(pageBlocked('starting')).toContain('Tunggu');
-    for (const state of ['off', 'unavailable', null] as const) expect(pageBlocked(state)).toContain('Dengan OCR');
+    expect(pageDescription()).not.toContain('Dengan OCR');
     expect(reasonLabel('read_identity_image')).toContain('NIK ditutup');
     expect(reasonLabel('identity_image_not_sent')).toContain('tidak dikirim');
     expect(reasonLabel('read_full_pages')).toContain('uji lama');
     expect(errorLabel('claude_failed')).toContain('Claude gagal'); // failed files saved by the old trial
-    expect(errorLabel('claude_unavailable')).toContain('Claude baca halaman');
-    expect(errorLabel('mode_retired')).toContain('uji lama');
+    expect(errorLabel('mode_retired')).toContain('cara baca lama');
   });
 });
 
@@ -324,26 +324,14 @@ describe('folder listing', () => {
 });
 
 describe('run confirmation', () => {
-  test('warns of what goes to Claude and its cost only when Claude helps', () => {
+  test('the one-line notice warns of what goes to Claude only when Claude reads', () => {
     for (const state of ['on', 'starting'] as const) {
-      const consent = claudeConsent(state, 3);
-      expect(consent).toContain('Dari 3 PDF');
-      expect(consent).toContain('potongan area tanda tangan');
-      expect(consent).toContain('biaya');
+      for (const part of ['halaman identitas', 'NIK ditutup', 'alamat', 'tanggal lahir', 'lokal']) {
+        expect(pageNotice(state)).toContain(part);
+      }
     }
-    expect([claudeConsent('off', 3), claudeConsent('unavailable', 3), claudeConsent(null, 3)]).toEqual([null, null, null]);
-  });
-
-  test('the one-line notices stay visible when the details are folded away', () => {
-    for (const state of ['on', 'starting'] as const) {
-      const notice = claudeNotice(state);
-      expect(notice).toContain('Claude');
-      expect(notice).toContain('biaya');
-    }
-    expect([claudeNotice('off'), claudeNotice('unavailable'), claudeNotice(null)]).toEqual([null, null, null]);
-    for (const part of ['halaman identitas', 'NIK ditutup', 'alamat', 'tanggal lahir', 'lokal']) {
-      expect(pageNotice()).toContain(part);
-    }
+    expect([pageNotice('off'), pageNotice('unavailable'), pageNotice(null)]).toEqual([null, null, null]);
+    expect(pageConsent(3)).toContain('potongan area tanda tangan');
   });
 });
 
@@ -409,6 +397,7 @@ describe('fields', () => {
     end: doubt('2026-03-31'),
     months: ok(3),
     signature: ok('YES'),
+    vendorSignature: ok('NO'),
   };
   const row = {
     fields,
@@ -459,6 +448,9 @@ describe('fields', () => {
     expect(fieldPage('nik', row)).toBe(1);
     expect(fieldPage('end', row)).toBe(2);
     expect(fieldPage('signature', row)).toBe(5);
+    expect(fieldPage('vendorSignature', row)).toBe(5); // read on the signature page, or a row from before
+    const earlier = { ...row, detail: { ...row.detail, vendorSignaturePage: 4 } };
+    expect([fieldPage('signature', earlier), fieldPage('vendorSignature', earlier)]).toEqual([5, 4]);
     expect(fieldPage('entity', row)).toBeNull(); // only in the filename
     expect(fieldPage('vendor', row)).toBe(1); // printed with the parties, on the identity page
   });

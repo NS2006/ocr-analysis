@@ -33,7 +33,7 @@
   const POLL_MS = 2000;
   // After the name column. The three Excel period columns share one cell here; the check dialog shows them apart.
   type Column = Exclude<FieldKey, 'name' | 'start' | 'end' | 'months'> | 'period';
-  const DATA: Column[] = ['nik', 'vendor', 'entity', 'position', 'period', 'signature'];
+  const DATA: Column[] = ['nik', 'vendor', 'entity', 'position', 'period', 'signature', 'vendorSignature'];
   const COLUMNS = 3 + DATA.length; // status, employee, data, action
   const MAX_FOLDERS_LISTED = 3;
 
@@ -140,7 +140,16 @@
     ),
   );
   const fieldCounts = $derived.by(() => {
-    const byGroup: Record<FieldGroup, number> = { nik: 0, vendor: 0, entity: 0, name: 0, position: 0, period: 0, signature: 0 };
+    const byGroup: Record<FieldGroup, number> = {
+      nik: 0,
+      vendor: 0,
+      entity: 0,
+      name: 0,
+      position: 0,
+      period: 0,
+      signature: 0,
+      vendorSignature: 0,
+    };
     for (const file of inTab) if (file.row) for (const group of groupsToCheck(file.row)) byGroup[group] += 1;
     return byGroup;
   });
@@ -756,7 +765,7 @@
     overflow-x: auto;
   }
   /* Wide enough for the whole table: no scroll box, so the header sticks under the top bar while the page scrolls. */
-  @media (min-width: 1240px) {
+  @media (min-width: 1300px) {
     .table-wrap {
       overflow: visible;
     }
@@ -764,8 +773,9 @@
       top: 60px;
     }
   }
-  /* About 1120px wide with every column at its narrowest, so it fits the card from 1240px up, where it stops
-     scrolling on its own: vendor, entity, position and the reasons wrap instead of widening it. */
+  /* About 1215px wide with every column at its narrowest (two signature columns since 2026-12-08), so it fits the
+     card from 1300px up, where it stops scrolling on its own: vendor, entity, position, the reasons and the two
+     signature headings wrap instead of widening it. */
   table {
     width: 100%;
     border-collapse: collapse;
@@ -783,6 +793,11 @@
     padding: var(--blue-space-2) var(--blue-space-3);
     border-bottom: 1px solid var(--blue-border);
     white-space: nowrap;
+  }
+  /* "Tanda tangan karyawan" and "Tanda tangan vendor" on one line each made the table too wide for the card. */
+  th.signature,
+  th.vendorSignature {
+    white-space: normal;
   }
   th,
   td {

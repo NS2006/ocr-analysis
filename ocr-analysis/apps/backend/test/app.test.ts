@@ -13,7 +13,6 @@ import type {
   LatestResult,
   ManagedUser,
   ReadMark,
-  StartMode,
   UserList,
 } from '@contract-ocr/shared-types';
 import { createApp } from '../src/app.ts';
@@ -172,7 +171,7 @@ describe('API', () => {
       periodMatches: true,
       signature: 'signed',
       decision: 'review_priority',
-      reasons: ['extractor_disabled', 'mode:ocr'], // the fake worker echoes the read mode
+      reasons: ['extractor_disabled'], // no read mode in the header: the fake worker would echo one
       nik: { status: 'found', masked: '************0001', birthDate: 'match', gender: 'absent', fromOcr: false },
     });
     expect(byName['Siti - 1jan-31mar26.pdf']!.row?.nik).toMatchObject({ status: 'missing', masked: null });
@@ -193,19 +192,21 @@ describe('API', () => {
     expect((await post(`/api/jobs/${job.id}/retry`, { file: 'reject - x.pdf' })).status).toBe(404); // a path, not a name
   });
 
-  test('a job reads in the OCR mode unless told otherwise; Claude reading the page needs Claude', async () => {
+  test('every job reads the one way; without Claude the workers read it locally instead of refusing', async () => {
     const job = await finished(((await (await post('/api/jobs', { folders: ['PT B'] })).json()) as Job).id);
-    expect(job.mode).toBe('ocr');
-    expect(job.files[0]!.row?.reasons).toContain('mode:ocr');
-    // these workers read without Claude, so the mode that has Claude read the identity page is refused
-    const refused = await post('/api/jobs', { folders: ['PT B'], mode: 'claude_page' });
-    expect([refused.status, await refused.json()]).toEqual([503, { error: 'claude_unavailable' }]);
-    // the old no-OCR trial (whole pages, unmasked) cannot be started any more
-    expect((await post('/api/jobs', { folders: ['PT B'], mode: 'full_page' })).status).toBe(400);
-    expect((await post('/api/jobs', { folders: ['PT B'], mode: 'photo' })).status).toBe(400);
+    expect([job.mode, job.claude, job.status]).toEqual(['claude_page', false, 'done']);
+    expect(job.files[0]!.row?.reasons).toContain('extractor_disabled');
+    // a read mode in the request is no longer part of the API (the OCR mode was removed, 2026-12-10): it is dropped
+    for (const mode of ['ocr', 'full_page', 'photo']) {
+      const asked = await post('/api/jobs', { folders: ['PT B'], mode });
+      expect(asked.status).toBe(201);
+      const read = await finished(((await asked.json()) as Job).id);
+      expect(read.mode).toBe('claude_page');
+      expect(read.files.flatMap((f) => f.row?.reasons ?? []).some((r) => r.startsWith('mode:'))).toBe(false);
+    }
   });
 
-  test('a job where Claude reads the page sends its mode to every file, retries included', async () => {
+  test('with Claude, every file is read with Claude reading the page, retries included', async () => {
     const withClaude = new WorkerPool({
       cmd: [process.execPath, join(import.meta.dir, 'fixtures', 'fake-worker.ts')],
       size: 1,
@@ -224,26 +225,26 @@ describe('API', () => {
         for (let i = 0; i < 200 && ['queued', 'running'].includes((await service.get(id)).status); i++) await Bun.sleep(25);
         return service.get(id);
       };
-      const job = await done((await service.start({ folders: ['PT A/Januari 2026 - Maret 2026'], files: [], mode: 'claude_page' })).id);
-      expect(job.mode).toBe('claude_page');
+      const job = await done((await service.start({ folders: ['PT A/Januari 2026 - Maret 2026'], files: [] })).id);
+      expect([job.mode, job.claude]).toEqual(['claude_page', true]);
       expect((await service.history(0, 5)).jobs[0]).toMatchObject({ id: job.id, mode: 'claude_page' });
-      const modes = (j: Job) => j.files.flatMap((f) => f.row?.reasons.filter((r) => r.startsWith('mode:')) ?? []);
-      expect(modes(job)).toEqual(['mode:claude_page', 'mode:claude_page']); // the rejected file has no row
+      const page = (j: Job) => j.files.flatMap((f) => f.row?.reasons.filter((r) => r === 'read_identity_image' || r.startsWith('mode:')) ?? []);
+      expect(page(job)).toEqual(['read_identity_image', 'read_identity_image']); // the rejected file has no row
       const retried = await done((await service.retryFailed(job.id, null)).id);
       expect(retried.files.find((f) => f.name === 'reject - x.pdf')?.state).toBe('error');
-      expect(modes(retried)).toEqual(['mode:claude_page', 'mode:claude_page']);
+      expect(page(retried)).toEqual(['read_identity_image', 'read_identity_image']);
     } finally {
       await withClaude.close();
     }
   });
 
-  test('a file whose page Claude could not read keeps the local reading in both modes; an old no-OCR run cannot rerun', async () => {
+  test('a file whose page Claude could not read keeps the local reading; a run of a removed mode cannot rerun', async () => {
     let workerFails = false;
     const stub: ExtractorClient = {
       status: () => ({ state: 'ready', error: null, workers: 1 }),
       claude: () => true,
       close: async () => {},
-      extract: async (filename, _data, _vendor, mode) => workerFails ? { ok: false, error: 'timeout' } : ({
+      extract: async (filename) => workerFails ? { ok: false, error: 'timeout' } : ({
         ok: true,
         filename: { name: 'Budi Santoso', start: '2026-01-01', end: '2026-03-31', duration_months: null, flags: [] },
         result: {
@@ -261,7 +262,7 @@ describe('API', () => {
             periode_regex: null,
             tanda_tangan: null,
             // the identity page image failed, so the worker read the file from the masked text instead
-            alasan: [`mode:${mode}`, 'extractor_error:timeout'],
+            alasan: ['extractor_error:timeout'],
           },
         },
       }),
@@ -271,15 +272,17 @@ describe('API', () => {
       for (let i = 0; i < 200 && ['queued', 'running'].includes((await service.get(id)).status); i++) await Bun.sleep(10);
       return service.get(id);
     };
-    const page = await done((await service.start({ folders: ['PT B'], files: [], mode: 'claude_page' })).id);
-    expect(page.files[0]).toMatchObject({ state: 'done', row: { reasons: ['mode:claude_page', 'extractor_error:timeout'] } });
-    const ocr = await done((await service.start({ folders: ['PT B'], files: [] })).id);
-    expect(ocr.files[0]).toMatchObject({ state: 'done', row: { reasons: ['mode:ocr', 'extractor_error:timeout'] } });
-    // stands in for a run of the old no-OCR trial loaded from the database: the workers no longer read whole pages
+    const page = await done((await service.start({ folders: ['PT B'], files: [] })).id);
+    expect(page.files[0]).toMatchObject({ state: 'done', row: { reasons: ['extractor_error:timeout'] } });
+    // stand in for runs of the removed modes loaded from the database (the OCR mode, the no-OCR trial): they keep
+    // their mode, and their failed files are not read again
     workerFails = true;
-    const old = await done((await service.start({ folders: ['PT B'], files: [], mode: 'full_page' as StartMode })).id);
-    expect([old.mode, old.files[0]?.state]).toEqual(['full_page', 'error']);
-    await expect(service.retryFailed(old.id, null)).rejects.toMatchObject({ code: 'mode_retired' });
+    for (const mode of ['ocr', 'full_page'] as const) {
+      const old = await done((await service.start({ folders: ['PT B'], files: [] })).id);
+      (service as unknown as { jobs: Map<string, { mode: string }> }).jobs.get(old.id)!.mode = mode;
+      expect([(await service.get(old.id)).mode, old.files[0]?.state]).toEqual([mode, 'error']);
+      await expect(service.retryFailed(old.id, null)).rejects.toMatchObject({ code: 'mode_retired' });
+    }
   });
 
   test('retries every failed file of a job at once, and only those', async () => {
@@ -540,7 +543,7 @@ describe('saving runs to the database', () => {
     const opened = await restarted.get(before.id);
     const byPath = (job: Job) => [...job.files].sort((x, y) => x.path.localeCompare(y.path));
     expect(byPath(opened)).toEqual(byPath(before));
-    expect(opened).toMatchObject({ status: 'done', startedBy: { id: user.id, email: TESTER.email }, mode: 'ocr' });
+    expect(opened).toMatchObject({ status: 'done', startedBy: { id: user.id, email: TESTER.email }, mode: 'claude_page' });
     const live = (await (await post(`/api/jobs/${before.id}/niks`, {})).json()) as { niks: Record<string, string> };
     expect(await restarted.niks(before.id)).toEqual(live.niks);
     expect((await restarted.forExport(before.id)).job.files).toHaveLength(3);
@@ -563,9 +566,9 @@ describe('saving runs to the database', () => {
       status: () => ({ state: 'ready', error: null, workers: 1 }),
       claude: () => false,
       close: async () => {},
-      extract: async (filename, data, vendor, mode) => {
+      extract: async (filename, data, vendor) => {
         await held; // the first file is still being read when the run is cancelled
-        return pool.extract(filename, data, vendor, mode);
+        return pool.extract(filename, data, vendor);
       },
     };
     const service = new JobService(new LocalFolderSource(root), stub, 1024 * 1024, 1, new DatabaseArchive(database.db));
@@ -603,7 +606,7 @@ describe('saving runs to the database', () => {
     expect(opened.result).toMatchObject({
       nik: NIK,
       file: { path: budi, state: 'done', row: { nameFromFilename: 'Budi Santoso' } },
-      run: { jobId: job.id, by: 'Penguji PDF', mode: 'ocr', status: 'done' },
+      run: { jobId: job.id, by: 'Penguji PDF', mode: 'claude_page', status: 'done' },
     });
     expect(await (await post('/api/files/result', { path: `${PERIOD}/reject - x.pdf` })).json()).toEqual({ result: null }); // only failed
     expect(await (await post('/api/files/result', { path: 'PT A/tidak ada.pdf' })).json()).toEqual({ result: null });

@@ -3,7 +3,18 @@ import { formatDate, formatNik } from './format.ts';
 import { noteLabel, t } from './i18n.ts';
 
 /** The Excel's data columns, in its order. */
-export const FIELDS: FieldKey[] = ['nik', 'vendor', 'entity', 'name', 'position', 'start', 'end', 'months', 'signature'];
+export const FIELDS: FieldKey[] = [
+  'nik',
+  'vendor',
+  'entity',
+  'name',
+  'position',
+  'start',
+  'end',
+  'months',
+  'signature',
+  'vendorSignature',
+];
 
 export const fieldLabel = (key: FieldKey) => t().fields.labels[key];
 
@@ -19,11 +30,12 @@ export const EXCEL_HEADER: Record<FieldKey, string> = {
   end: 'END PERIODE',
   months: 'MONTH',
   signature: 'SIGN',
+  vendorSignature: 'SIGN VENDOR',
 };
 
 /** Field filters: the three period columns are checked together, against the same page. */
-export type FieldGroup = 'nik' | 'vendor' | 'entity' | 'name' | 'position' | 'period' | 'signature';
-export const FIELD_GROUPS: FieldGroup[] = ['nik', 'vendor', 'entity', 'name', 'position', 'period', 'signature'];
+export type FieldGroup = 'nik' | 'vendor' | 'entity' | 'name' | 'position' | 'period' | 'signature' | 'vendorSignature';
+export const FIELD_GROUPS: FieldGroup[] = ['nik', 'vendor', 'entity', 'name', 'position', 'period', 'signature', 'vendorSignature'];
 export const groupLabel = (group: FieldGroup) => t().fields.groups[group];
 const GROUP_OF: Record<FieldKey, FieldGroup> = {
   nik: 'nik',
@@ -35,6 +47,7 @@ const GROUP_OF: Record<FieldKey, FieldGroup> = {
   end: 'period',
   months: 'period',
   signature: 'signature',
+  vendorSignature: 'vendorSignature',
 };
 
 /** What the person has to do with a file: nothing, check yellow values, retry it, or wait. */
@@ -64,7 +77,9 @@ export function displayValue(key: FieldKey, field: FieldValue): string | null {
   if (key === 'nik') return formatNik(String(value));
   if (key === 'start' || key === 'end') return formatDate(String(value));
   if (key === 'months') return t().fields.months(String(value));
-  if (key === 'signature') return value === 'YES' ? t().fields.signed : value === 'NO' ? t().fields.unsigned : String(value);
+  if (key === 'signature' || key === 'vendorSignature') {
+    return value === 'YES' ? t().fields.signed : value === 'NO' ? t().fields.unsigned : String(value);
+  }
   return String(value);
 }
 
@@ -89,11 +104,13 @@ export function periodCell(row: ContractRow): { range: string | null; months: st
 }
 
 /** The page to look at for a field: the identity page for who the person is and who employs them, the period page
- *  for the dates, the signature page for the signature; none for the entity, which only the filename holds. */
+ *  for the dates, the signature page for the signature, and the page the vendor's signature was read on for that one
+ *  (an earlier page when the signature page holds no vendor block); none for the entity, which only the filename holds. */
 export function fieldPage(key: FieldKey, row: ContractRow): number | null {
-  const { identityPages, signaturePage } = row.detail;
+  const { identityPages, signaturePage, vendorSignaturePage } = row.detail;
   if (key === 'entity') return null;
   if (key === 'signature') return signaturePage;
+  if (key === 'vendorSignature') return vendorSignaturePage ?? signaturePage;
   if (key === 'start' || key === 'end' || key === 'months') return identityPages.at(-1) ?? null;
   return identityPages[0] ?? null;
 }

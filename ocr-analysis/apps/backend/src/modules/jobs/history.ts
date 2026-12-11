@@ -18,7 +18,7 @@ import { type SQL, and, asc, count, desc, eq, exists, gte, ilike, inArray, isNul
 import type { Database } from '../database/database.ts';
 import { type OcrDetailRow, ocrContractDetails, ocrHeaders, users } from '../database/schema.ts';
 import { vendorOf } from './export.ts';
-import { type RowFacts, type SavedFields, keyedFields, legacyNote } from './fields.ts';
+import { NOT_READ, type RowFacts, type SavedFields, keyedFields, legacyNote } from './fields.ts';
 
 /** Reads saved runs back: the shared history list, and one run as the results page shows it. */
 
@@ -311,6 +311,7 @@ function savedRow(detail: OcrDetailRow): ContractRow {
       end: field('end', end),
       months: field('months', detail.months),
       signature: field('signature', detail.signature),
+      vendorSignature: NOT_READ,
     },
     reader: 'pattern',
     readByFallback: false,

@@ -65,24 +65,29 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from copy_to_onedrive import period_folder, safe_folder  # noqa: E402  (the same layout the copy uses)
 
-FIELDS = ["name", "nik", "position", "start", "end", "months", "signature", "vendor", "entity"]
+# SIGN VENDOR (2026-12-09): runs made before the vendor's signature was read have no such cell; their reports show "-"
+# for it, and their whole-file counts stay over the other fields.
+FIELDS = ["name", "nik", "position", "start", "end", "months", "signature", "vendorSignature", "vendor", "entity"]
 FIELD_LABEL = {"name": "Employee name", "nik": "NIK", "position": "Position", "start": "Contract start",
                "end": "Contract end", "months": "Duration (months)", "signature": "Employee signature",
-               "vendor": "Vendor", "entity": "Entity (ENTITAS)"}
+               "vendorSignature": "Vendor signature", "vendor": "Vendor", "entity": "Entity (ENTITAS)"}
+SIGNATURES = ("signature", "vendorSignature")  # a blank one is undecided, not missing
 FORMS = ["digital", "scan", "photo"]
 FORM_LABEL = {"digital": "Digital PDF", "scan": "Scan", "photo": "Phone photo"}
 CALLS = ["text", "nik", "signature", "page", "pages"]
 CALL_LABEL = {"text": "Identity page text", "nik": "NIK line crop", "signature": "Signature area crop",
               "page": "Identity page image (NIK blacked out)", "pages": "Whole first and last page (old trial)"}
-# The website's read modes a new job can start in: OCR (the main flow), or claude_page, where the same local OCR reads
-# the NIK, signature and vendor while Claude reads the name, period and title from the identity page as an image with
-# the NIK blacked out. The old no-OCR trial (full_page) can no longer be started; its saved reports still read.
-MODES = ["ocr", "claude_page"]
+# The website reads one way (owner 2026-12-10): the local OCR reads the NIK, signature and vendor while Claude reads the
+# name, period and title from the identity page as an image with the NIK blacked out ('claude_page'); with Claude off,
+# everything is read locally. The OCR mode ('ocr') and the no-OCR trial ('full_page') can no longer be started; their
+# saved reports still read and keep their labels.
 
 
 def reading_label(run: dict) -> str:
     """How the job read, for the reports."""
     if run.get("mode") == "claude_page":
+        if not run["claude"]:
+            return "Read locally, no Claude"
         return "OCR for the NIK and signature; Claude reads the identity page image (NIK blacked out)"
     if run.get("mode") == "full_page":
         return "No OCR: the whole first and last page sent to Claude (old trial)"
@@ -178,14 +183,12 @@ def wait_until_ready(site: Website) -> dict:
         time.sleep(2)
 
 
-def claude_problem(state: str, mode: str, allow_without: bool) -> str | None:
+def claude_problem(state: str, allow_without: bool) -> str | None:
     """Why a new job must not start, given the website's Claude state, or None. 'off' is the website's own setting
     (CLAUDE_MODE=off), so the patterns-only run is what was asked for; 'unavailable' or 'starting' means Claude is
     switched on but the workers cannot reach it, and the run would quietly read without it."""
     if state == "on":
         return None
-    if mode == "claude_page":
-        return "Claude reading the identity page needs Claude, which the website does not have ready now."
     if state == "off" or allow_without:
         return None
     return (f"Claude is switched on in the website's settings but its workers cannot reach it ({state}): the run would "
@@ -296,6 +299,7 @@ class Truth:
     def expected(self) -> dict[str, object]:
         r, meta = self.record, self.record["meta"]
         signed = r.get("has_employee_signature")
+        vendor_signed = meta.get("has_hr_signature")
         return {
             "name": r.get("employee_name"),
             "nik": r.get("employee_nik"),
@@ -304,6 +308,7 @@ class Truth:
             "end": r.get("contract_end"),
             "months": meta.get("duration_months"),
             "signature": None if signed is None else ("YES" if signed else "NO"),
+            "vendorSignature": None if vendor_signed is None else ("YES" if vendor_signed else "NO"),
             "vendor": safe_folder(meta["company"]),
             "entity": r.get("entitas"),
         }
@@ -345,7 +350,7 @@ def verdict(key: str, expected: object, got: object) -> str:
     if got is None or got == "":
         if expected is None:
             return CORRECT
-        return UNDECIDED if key == "signature" else MISSING
+        return UNDECIDED if key in SIGNATURES else MISSING
     if expected is None:
         return WRONG  # read a value the contract does not have
     if isinstance(expected, str) and isinstance(got, str):
@@ -387,13 +392,24 @@ class Scored:
         return self.row is not None and not any(c["flagged"] for c in self.cells.values())
 
 
+def _not_read(cell: dict) -> bool:
+    """The website's SIGN VENDOR cell on a row read before 2026-12-08: empty, uncoloured, 'not read' as its basis (a
+    note key from the API, or the note's text from the benchmark's rows)."""
+    basis = cell.get("basis")
+    key = basis.get("key") if isinstance(basis, dict) else basis
+    return cell.get("value") is None and cell.get("check") is None and isinstance(key, str) and (
+        key == "vendor_signature.not_read" or key.startswith(("Tidak dibaca", "Not read")))
+
+
 def score(truth: Truth, file: dict | None, niks: dict[str, str]) -> Scored:
     scored = Scored(truth, file, niks.get(truth.path))
     if scored.row is None:
         return scored
     also = truth.also_correct()
     for key, expected in truth.expected().items():
-        cell = scored.row["fields"][key]
+        cell = scored.row["fields"].get(key)
+        if cell is None or _not_read(cell):
+            continue  # a run from before this column was read: not scored, shown as "-"
         got = scored.nik if key == "nik" and cell["value"] else cell["value"]  # the row holds the masked NIK only
         result = verdict(key, expected, got)
         if result == WRONG and any(verdict(key, other, got) == CORRECT for other in also.get(key, [])):
@@ -421,8 +437,11 @@ def analyse(job: dict, workers: int, gt: Path, scored: list[Scored], extra: list
     started, finished = local_time(job["startedAt"]), local_time(job.get("finishedAt"))
     wall = (finished - started).total_seconds() if finished else None
 
-    fields = {}
+    fields: dict[str, dict | None] = {}
     for key in FIELDS:
+        if read and not any(key in s.cells for s in read):
+            fields[key] = None  # this run did not read the field (SIGN VENDOR before 2026-12-08): shown as "-"
+            continue
         c = Counter()
         for s in scored:
             cell = s.cells.get(key)
@@ -433,13 +452,15 @@ def analyse(job: dict, workers: int, gt: Path, scored: list[Scored], extra: list
             c["flagged"] += cell["flagged"]
             c["silent"] += cell["verdict"] != CORRECT and not cell["flagged"]
         fields[key] = {"total": n, **{k: c[k] for k in (CORRECT, WRONG, MISSING, UNDECIDED, "flagged", "silent")}}
+    counted = [f for f in fields.values() if f is not None]
 
     by_form = {}
     for form in FORMS:
         group = [s for s in scored if s.truth.form == form]
         if group:
             by_form[form] = {"files": len(group), "all_correct": sum(s.all_correct for s in group),
-                             **{key: sum(s.cells.get(key, {}).get("verdict") == CORRECT for s in group) for key in FIELDS}}
+                             **{key: None if fields[key] is None else
+                                sum(s.cells.get(key, {}).get("verdict") == CORRECT for s in group) for key in FIELDS}}
 
     issues = [
         {"file": s.truth.name, "path": s.truth.path, "form": s.truth.form, "field": key, "expected": cell["expected"],
@@ -505,10 +526,10 @@ def analyse(job: dict, workers: int, gt: Path, scored: list[Scored], extra: list
             "extra_in_job": len(extra), "forms": {form: sum(s.truth.form == form for s in scored) for form in FORMS},
         },
         "headline": {
-            "values": n * len(FIELDS), "values_correct": sum(f[CORRECT] for f in fields.values()),
+            "values": n * len(counted), "values_correct": sum(f[CORRECT] for f in counted),
             "files_all_correct": sum(s.all_correct for s in scored), "ready": sum(s.ready for s in scored),
             "ready_wrong": sum(s.ready and not s.all_correct for s in scored),
-            "silent": sum(f["silent"] for f in fields.values()), "flagged_files": sum(not s.ready for s in read),
+            "silent": sum(f["silent"] for f in counted), "flagged_files": sum(not s.ready for s in read),
         },
         "fields": fields, "by_form": by_form, "loose_names": loose_names,
         "decisions": {d: decisions[d] for d in DECISIONS if decisions[d]},
@@ -607,9 +628,12 @@ def print_report(console: Console, r: dict, out: Path) -> None:
                             ("Wrong, not marked", "right")]:
         t.add_column(header, justify=justify)
     for key in FIELDS:
-        f = r["fields"][key]
+        f = r["fields"].get(key)
+        if f is None:  # not read in this run (SIGN VENDOR before 2026-12-08)
+            t.add_row(FIELD_LABEL[key], "-", Text("not read in this run", style="grey62"), "", "", "", "", "")
+            continue
         t.add_row(FIELD_LABEL[key], f"{f[CORRECT]}/{f['total']}", meter(f[CORRECT], f["total"]),
-                  str(f[WRONG] or "-"), str(f[MISSING] or "-"), str(f[UNDECIDED] or "-") if key == "signature" else "",
+                  str(f[WRONG] or "-"), str(f[MISSING] or "-"), str(f[UNDECIDED] or "-") if key in SIGNATURES else "",
                   str(f["flagged"] or "-"), Text(str(f["silent"]), style="bold red") if f["silent"] else Text("-"))
     console.print(t, end="")
     if r["loose_names"]:
@@ -622,7 +646,8 @@ def print_report(console: Console, r: dict, out: Path) -> None:
             t.add_column(f"{FORM_LABEL[form]} ({g['files']})", justify="right")
         for key in [*FIELDS, "all_correct"]:
             label = "Every field correct" if key == "all_correct" else FIELD_LABEL[key]
-            t.add_row(label, *[Text(f"{pct(g[key], g['files'], 0)}  {g[key]}/{g['files']}", style=grade(g[key], g["files"]))
+            t.add_row(label, *[Text("-", style="grey62") if g.get(key) is None else
+                               Text(f"{pct(g[key], g['files'], 0)}  {g[key]}/{g['files']}", style=grade(g[key], g["files"]))
                                for g in r["by_form"].values()], end_section=key == FIELDS[-1])
         console.print(t, end="")
 
@@ -817,9 +842,13 @@ generator's ground truth</p>
 <th>Accuracy</th><th class="n">Wrong value</th><th class="n">Not found</th><th class="n">Undecided</th>
 <th class="n">Marked for check</th><th class="n">Wrong, not marked</th></tr></thead><tbody>""")
     for key in FIELDS:
-        f = r["fields"][key]
+        f = r["fields"].get(key)
+        if f is None:  # not read in this run (SIGN VENDOR before 2026-12-08)
+            parts.append(f'<tr><td>{FIELD_LABEL[key]}</td><td class="n">-</td>'
+                         '<td class="muted" colspan="6">not read in this run</td></tr>')
+            continue
         silent = f'<b style="color:var(--critical-ink)">{f["silent"]}</b>' if f["silent"] else '<span class="muted">0</span>'
-        undecided = (f[UNDECIDED] or "-") if key == "signature" else ""
+        undecided = (f[UNDECIDED] or "-") if key in SIGNATURES else ""
         parts.append(f'<tr><td>{FIELD_LABEL[key]}</td><td class="n">{f[CORRECT]}/{f["total"]}</td>'
                      f'<td>{html_meter(f[CORRECT], f["total"])}</td><td class="n">{f[WRONG] or "-"}</td>'
                      f'<td class="n">{f[MISSING] or "-"}</td><td class="n">{undecided}</td>'
@@ -834,6 +863,7 @@ generator's ground truth</p>
         for key in [*FIELDS, "all_correct"]:
             label = "<b>Every field correct</b>" if key == "all_correct" else FIELD_LABEL[key]
             parts.append(f"<tr><td>{label}</td>" + "".join(
+                '<td class="muted">-</td>' if g.get(key) is None else
                 f'<td>{html_meter(g[key], g["files"])}<span class="muted">{g[key]} of {g["files"]}</span></td>'
                 for g in r["by_form"].values()) + "</tr>")
         parts.append("</tbody></table></div>")
@@ -936,7 +966,10 @@ generator's ground truth</p>
             continue
         cells = []
         for key in FIELDS:
-            c = s.cells[key]
+            c = s.cells.get(key)
+            if c is None:  # not read in this run (SIGN VENDOR before 2026-12-08)
+                cells.append('<td class="cell muted">-</td>')
+                continue
             tip = (f"{FIELD_LABEL[key]}: {VERDICT_LABEL[c['verdict']]}\nGround truth: {shown(c['expected'])}\n"
                    f"Read: {shown(c['got'])}" + (f"\nMarked: {c['note']}" if c["flagged"] else ""))
             cells.append(f'<td class="cell{" marked" if c["flagged"] else ""}" title="{html.escape(tip)}">'
@@ -986,9 +1019,6 @@ def main() -> None:
     parser.add_argument("--kelompok", choices=["kalibrasi", "uat"], help="only this group of the ground truth")
     parser.add_argument("--limit", type=int, help="only the first N files, for a quick trial")
     parser.add_argument("--out", type=Path, help="report folder (default: accuracy/<time> next to this script, or the --from folder)")
-    parser.add_argument("--mode", choices=MODES, default="ocr",
-                        help="how a new job reads: with OCR (default), or claude_page, where Claude reads the identity "
-                             "page as an image with the NIK blacked out (use generated contracts)")
     parser.add_argument("--allow-without-claude", action="store_true",
                         help="start a new job even when the website has Claude switched on but cannot reach it (it then "
                              "reads with the text patterns only); with CLAUDE_MODE=off no flag is needed")
@@ -1031,13 +1061,13 @@ def main() -> None:
         if args.job:
             job_id = args.job
         else:
-            problem = claude_problem(health["claude"], args.mode, args.allow_without_claude)
+            problem = claude_problem(health["claude"], args.allow_without_claude)
             if problem:
                 sys.exit(problem)
             if health["claude"] != "on":
                 console.print(f"[yellow]Claude is {health['claude']}: the run reads with the text patterns only.[/]")
             try:
-                started = site.call("POST", "/api/jobs", {"files": [t.path for t in truths], "mode": args.mode})
+                started = site.call("POST", "/api/jobs", {"files": [t.path for t in truths]})
             except ApiError as error:
                 if error.code in ("user_has_job", "job_running"):
                     sys.exit(f"The benchmark user already has a run queued or running ({error.body.get('jobId')}). "
@@ -1047,7 +1077,7 @@ def main() -> None:
                              "output folder, and check FOLDER_ROOT in ocr-analysis/apps/backend/.env.")
                 sys.exit(f"The website refused the job: {error}")
             job_id = started["id"]
-            console.print(f"Started job {job_id} ({args.mode}) for {len(truths)} file(s) at {dt.datetime.now():%H:%M:%S}; "
+            console.print(f"Started job {job_id} for {len(truths)} file(s) at {dt.datetime.now():%H:%M:%S}; "
                           "it is also on the website under 'Hasil OCR terakhir'.")
             if started["claude"]:
                 watch = ClaudeWatch()

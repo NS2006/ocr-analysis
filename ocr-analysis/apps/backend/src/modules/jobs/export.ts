@@ -17,11 +17,11 @@ export const COLUMNS: WorkbookSpec['columns'] = [
   { header: 'ENTITAS' },
   { header: 'NAMA KARYAWAN' },
   { header: 'POSISI' },
-  { header: 'TANGGAL JOIN AWAL', type: 'date' },
   { header: 'START PERIODE', type: 'date' },
   { header: 'END PERIODE', type: 'date' },
   { header: 'MONTH', type: 'number' },
   { header: 'SIGN' },
+  { header: 'SIGN VENDOR' },
   { header: 'FILE' },
 ];
 
@@ -61,7 +61,7 @@ function fileRow(file: JobFile, niks: ReadonlyMap<string, string>): WorkbookCell
         ? `File tidak terbaca: ${FAILED[file.error ?? ''] ?? file.error ?? 'kesalahan'}`
         : 'File belum diproses';
     const missing = cell(null, why);
-    return [missing, vendorCell, EMPTY, missing, missing, EMPTY, missing, missing, missing, missing, cell(file.path)];
+    return [missing, vendorCell, EMPTY, missing, missing, missing, missing, missing, missing, missing, cell(file.path)];
   }
   const { fields } = row;
   const nik = fields.nik.value === null ? null : (niks.get(file.path) ?? fields.nik.value);
@@ -71,11 +71,11 @@ function fileRow(file: JobFile, niks: ReadonlyMap<string, string>): WorkbookCell
     excel(fields.entity),
     excel(fields.name),
     excel(fields.position),
-    EMPTY, // TANGGAL JOIN AWAL: not in the contract
     excel(fields.start),
     excel(fields.end),
     excel(fields.months),
     excel(fields.signature),
+    excel(fields.vendorSignature),
     cell(file.path),
   ];
 }

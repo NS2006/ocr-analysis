@@ -14,6 +14,8 @@ check. The repository also holds the tools that test it on synthetic contracts.
 | `ocr-analysis/` | The product: the Python reader (`contract-extractor`) and the local website (Bun + Elysia API, Svelte frontend) | [ocr-analysis/README.md](ocr-analysis/README.md) |
 | `contract-pdf-generator/` | Makes synthetic contracts with an answer key, copies them into the website's folder, and scores the website's reading | [contract-pdf-generator/README.md](contract-pdf-generator/README.md) |
 | `ocr-benchmark/` | Reads both synthetic datasets with every reader setup, Claude off or on, to compare accuracy, Claude tokens and CPU | [ocr-benchmark/README.md](ocr-benchmark/README.md) |
+| `signature-cnn-model/` | A small two-stream CNN (shape and colour, adaptive fusion) that tells whether a signature crop is signed; trained on 100,000 synthetic crops, and the website's signature reader since 2026-12-11 | [signature-cnn-model/README.md](signature-cnn-model/README.md) |
+| `signature-crop-generator/` | Makes synthetic, labelled signature crops (signed or not) for training that CNN: many signature styles, stamps, meterai, scans and photos, and imperfect crops that cut the signature as the pipeline sometimes does | [signature-crop-generator/README.md](signature-crop-generator/README.md) |
 | `Database Design/` | The database ERD (Visual Paradigm file, PNG, and `erd.py` that draws it) | |
 | `requirements.txt` | One Python 3.11 environment for the reader and the generator | |
 
@@ -25,8 +27,8 @@ compared:
 
 | Approach | How Claude is used | Where |
 | --- | --- | --- |
-| 1. RapidOCR → Tesseract → Claude | Only for the fields the local reading leaves unsure: masked text, plus a crop of an unsure NIK and of the signature | Website, "OCR" mode |
-| 2. Claude baca halaman | Reads the name, dates, position and employer from the identity page, as an image with the NIK blacked out (a native PDF's masked text instead); the NIK and signature stay local | Website, "Claude baca halaman" mode |
+| 1. RapidOCR → Tesseract → Claude | Only for the fields the local reading leaves unsure: masked text, plus a crop of an unsure NIK and of the signature | Removed from the website 2026-12-10 (owner decision); results kept below |
+| 2. Claude baca halaman | Reads the name, dates, position and employer from the identity page, as an image with the NIK blacked out (a native PDF's masked text instead); the NIK stays local, and a signature the local CNN is unsure of goes as a crop | Website, the only read mode since 2026-12-10 |
 | 3. Full Claude | Reads every field from the whole first and last page, no OCR | Benchmark only |
 
 All results are on synthetic contracts: the scans and photos of the first and second datasets (973 contracts).
@@ -48,6 +50,11 @@ What the benchmark showed:
 - **Native PDFs are easy for every setup:** 623 of 627 fully correct without Claude (the 4 misses are undecided
   signatures), 627 with approaches 1 and 2, and 621 with approach 3.
 - **No GPU is needed.** The local OCR takes about 31 to 36 CPU seconds per scanned contract; Claude runs at Anthropic.
+- **The signature CNN** (the website's default since 2026-12-11) decides each signature it is sure of and sends only the
+  unsure ones to Claude. On the same 973 contracts with approach 2, all 10 fields (vendor signature included) went from
+  915 to 952 fully correct, signature crops to Claude from 758 to 15, and Claude tokens from 19.11 M to 16.97 M. Since
+  the same day the NIK is never sent to Claude: 21 NIKs stay yellow for a person (16 of them right), against 4 before.
+  Details: [signature-cnn-model/README.md](signature-cnn-model/README.md).
 - The full tables are in [ocr-benchmark/README.md](ocr-benchmark/README.md),
   [ocr-benchmark/results/comparison.txt](ocr-benchmark/results/comparison.txt) and the cost table
   [ocr-benchmark/results/cost-comparison.png](ocr-benchmark/results/cost-comparison.png).
@@ -66,7 +73,7 @@ Still open:
 - ENTITAS from the document.
 
 Next:
-1. Choose the approach for the website (approach 2 is assumed for the real version).
+1. Approach 2 is the website's only read mode (owner decision 2026-12-10); approach 1 was removed, its results are kept above.
 2. Fix the open points above, then check on more real contracts, after approval.
 3. Before anyone else uses it:
    - complete the go-live dossier, `ocr-analysis/PROJECT.md`, including GRC approval for sending the masked identity

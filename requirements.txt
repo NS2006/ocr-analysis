@@ -13,3 +13,7 @@ reportlab==5.1.0
 
 # Runs the notebook in VS Code or Jupyter with this venv as the kernel
 ipykernel==7.4.0
+
+# Training the signature CNN (signature-cnn-model/) also needs torch. It is not listed here: the reader never imports
+# it, and its CUDA build comes from PyTorch's own index. Install it once, separately:
+#   .venv/Scripts/python -m pip install "torch==2.14.1+cu126" "filelock==4.4.2" "setuptools==84.2.1" --index-url https://download.pytorch.org/whl/cu126 --extra-index-url https://pypi.org/simple

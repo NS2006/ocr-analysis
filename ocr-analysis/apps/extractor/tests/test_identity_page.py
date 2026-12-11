@@ -13,7 +13,18 @@ import anthropic
 import cv2
 import numpy as np
 import pytest
-from helpers import EMPLOYEE_NIK, IDENTITY_LINES, PERIOD_LINES, llm_answer, make_pdf, signed_contract_pdf
+from helpers import (
+    BODY_FILLER,
+    EMPLOYEE_NIK,
+    IDENTITY_LINES,
+    PERIOD_LINES,
+    flow,
+    llm_answer,
+    make_pdf,
+    signature_extras,
+    signature_rows,
+    signed_contract_pdf,
+)
 
 from contract_extractor import pipeline
 
@@ -68,6 +79,7 @@ def page_answer(
     title: str | None = "Staf Gudang",
     vendor: str | None = VENDOR,
     conf: float = 0.95,
+    signer: str | None = "Andi Wijaya",
 ) -> ExtractionResult:
     return ExtractionResult(
         nama_karyawan=TextAnswer(nilai=name, confidence=conf if name else 0.0),
@@ -76,6 +88,7 @@ def page_answer(
         tanggal_selesai=DateAnswer(nilai=end, confidence=conf if end else 0.0),
         durasi_bulan=MonthsAnswer(nilai=12, confidence=conf),
         vendor=TextAnswer(nilai=vendor, confidence=conf if vendor else 0.0),
+        penandatangan_vendor=TextAnswer(nilai=signer, confidence=conf if signer else 0.0),
         usage=USED,
     )
 
@@ -119,7 +132,8 @@ class PageReader:
 
 @pytest.fixture
 def contract(tmp_path) -> bytes:
-    return signed_contract_pdf(tmp_path / FILENAME, "annotation").read_bytes()  # five pages, signature on the last
+    # five pages, both parties signed on the last
+    return signed_contract_pdf(tmp_path / FILENAME, "annotation", "company_vector").read_bytes()
 
 
 @pytest.fixture
@@ -139,7 +153,7 @@ def test_a_native_identity_page_goes_as_masked_text_not_an_image(contract):
 
 def _read(data: bytes, reader: PageReader | None = None, filename: str = FILENAME, settings: Settings = WEBSITE):
     reader = reader or PageReader()
-    return process_bytes(data, filename, settings, None, reader, VENDOR, page_image=True), reader
+    return process_bytes(data, filename, settings, None, reader, VENDOR), reader
 
 
 def _decode(jpeg: bytes) -> np.ndarray:
@@ -165,6 +179,8 @@ def test_claude_reads_name_period_and_title_from_the_identity_page_and_the_rest_
     assert result.log.pembaca is Reader.LLM
     # the NIK, the signature and the vendor lookup are the local reading's
     assert (result.nik, result.log.nik.status, result.status_ttd) == (EMPLOYEE_NIK, NikStatus.FOUND, SignatureStatus.SIGNED)
+    # the vendor's signature, found above the name of its signer that Claude read
+    assert (result.status_ttd_vendor, result.log.tanda_tangan_vendor.jangkar) == (SignatureStatus.SIGNED, "nama")
     assert (result.log.vendor_dari, result.log.validasi_vendor, result.vendor_dokumen) == ("teks", "cocok", VENDOR)
     assert (result.log.panggilan_llm, result.log.token_llm) == ([CALL_IDENTITY_PAGE], USED)
     assert result.log.validasi_nama_file == {"nama": "cocok", "periode": "cocok"}
@@ -207,14 +223,15 @@ def _frame(request_id: int, data: bytes, **extra) -> bytes:
     return json.dumps(header).encode() + b"\n" + data
 
 
-@pytest.mark.parametrize("mode", ["ocr", "claude_page"])
-def test_the_worker_accepts_both_modes(contract, mode):
-    messages = _serve(_frame(1, contract, mode=mode))
+@pytest.mark.parametrize("extra", [{}, {"mode": "claude_page"}])
+def test_the_worker_reads_the_one_way_with_or_without_naming_it(contract, extra):
+    messages = _serve(_frame(1, contract, **extra))
     assert messages[1]["ok"] is True
 
 
-@pytest.mark.parametrize("mode", ["full_page", "photo", "", 1, None])
-def test_the_old_whole_page_mode_and_unknown_modes_are_a_bad_header(contract, mode):
+# the OCR mode (removed 2026-12-10) and the old whole-page trial are refused, so an old backend fails loudly
+@pytest.mark.parametrize("mode", ["ocr", "full_page", "photo", "", 1, None])
+def test_the_removed_modes_and_unknown_modes_are_a_bad_header(contract, mode):
     messages = _serve(_frame(1, contract, mode=mode))
     assert messages[1] == {"id": None, "ok": False, "error": ERROR_BAD_HEADER}
 
@@ -313,3 +330,73 @@ def test_gemini_reads_no_page_image():
     with pytest.raises(ExtractorError) as caught:
         GeminiVertexExtractor(SimpleNamespace(), "gemini-x").read_page([PAGE_1])
     assert caught.value.kind == "image_unsupported"
+
+
+def test_a_vendor_signer_read_as_the_employee_is_dropped_and_the_heading_anchors_it(contract, as_scan):
+    result, reader = _read(contract, PageReader(page_answer(signer="Budi Santoso")))
+    assert (result.status_ttd_vendor, result.log.tanda_tangan_vendor.jangkar) == (SignatureStatus.UNCERTAIN, "sebutan")
+    assert reader.crops == ["ttd_vendor"]  # unsure by the heading alone: its crop goes to Claude
+    assert result.log.tanda_tangan.jangkar == "nama"  # the employee's own check is unchanged
+
+
+def test_the_vendor_signers_name_is_never_part_of_the_result(contract, as_scan):
+    result, _ = _read(contract)
+    assert result.log.tanda_tangan_vendor.jangkar == "nama"  # it was used ...
+    assert "Andi Wijaya" not in result.model_dump_json()  # ... and is in no output
+
+
+def _statement_contract(tmp_path: Path, closing: bool = True, attachment: bool = False) -> bytes:
+    """Both parties sign the closing page 4; the last page is a statement only the employee signs, and it scores as
+    the signature page (2026-12-08: a real scanned contract signed on page 6 of 8 ends with such a statement).
+    `attachment`: a page between them prints both names, without the parties' labels, and the vendor signs it too."""
+    statement = flow(["SURAT PERNYATAAN", "Saya yang bertanda tangan di bawah ini bersedia mematuhi peraturan Perusahaan."]) + [
+        (322.0, 50.0, "Demikian pernyataan ini saya buat kepada Perusahaan dengan sadar dan ditandatangani di atas meterai."),
+        (350.0, 380.0, "Jakarta, 1 Januari 2026"),
+        (368.0, 380.0, "Yang menyatakan,"),
+        (448.0, 380.0, "Budi Santoso"),
+        (462.0, 380.0, "Tenaga Kerja"),
+    ]
+    pages: list[tuple[str, object]] = [
+        ("text", "\n".join(IDENTITY_LINES + PERIOD_LINES)),
+        ("text", "\n".join([BODY_FILLER] * 45)),  # clauses that name PIHAK PERTAMA, where nobody signs
+        ("text", "\n".join([BODY_FILLER] * 45)),
+    ]
+    extras = {}
+    if closing:
+        rows = flow(["Pasal 10 Penutup"] + [BODY_FILLER] * 6) + signature_rows(350.0)
+        pages.append(("layout", [(x, y, text) for y, x, text in rows]))
+        extras[len(pages) - 1] = signature_extras("annotation", "company_vector")
+    if attachment:
+        rows = flow(["LAMPIRAN URAIAN TUGAS", "Tugas pokok sesuai penempatan."]) + [
+            (350.0, 380.0, "Jakarta, 1 Januari 2026"),
+            (448.0, 80.0, "Andi Wijaya"),
+            (448.0, 380.0, "Budi Santoso"),
+        ]
+        pages.append(("layout", [(x, y, text) for y, x, text in rows]))
+        extras[len(pages) - 1] = signature_extras("annotation", "company_vector")
+    pages.append(("layout", [(x, y, text) for y, x, text in statement]))
+    extras[len(pages) - 1] = signature_extras("annotation")
+    return make_pdf(tmp_path / FILENAME, pages, extras).read_bytes()
+
+
+def test_a_vendor_block_on_an_earlier_page_is_read_there(tmp_path, as_scan):
+    result, _ = _read(_statement_contract(tmp_path))
+    assert (result.log.p_ttd, result.log.p_ttd_vendor) == (5, 4)  # the employee's page stays the last
+    assert result.status_ttd is SignatureStatus.SIGNED
+    assert (result.status_ttd_vendor, result.log.tanda_tangan_vendor.jangkar) == (SignatureStatus.SIGNED, "nama")
+    assert any(c.startswith("signature_vendor@") for c in result.log.komponen_halaman[4])
+    assert "vendor_signature_anchor_not_found" not in result.log.alasan
+
+
+def test_the_page_both_parties_sign_wins_over_a_nearer_attachment_the_vendor_signs(tmp_path, as_scan):
+    result, _ = _read(_statement_contract(tmp_path, attachment=True))
+    assert result.log.p_ttd == 6
+    assert result.log.p_ttd_vendor == 4  # the contract's signing page, not the attachment on page 5
+
+
+def test_without_a_vendor_block_before_it_the_vendor_stays_unread_on_the_signature_page(tmp_path, as_scan):
+    result, _ = _read(_statement_contract(tmp_path, closing=False))
+    assert (result.log.p_ttd, result.log.p_ttd_vendor) == (4, 4)  # no clause page is taken for a signing page
+    assert result.status_ttd_vendor is SignatureStatus.UNCERTAIN
+    assert "vendor_signature_anchor_not_found" in result.log.alasan
+    assert result.status_ttd is SignatureStatus.SIGNED

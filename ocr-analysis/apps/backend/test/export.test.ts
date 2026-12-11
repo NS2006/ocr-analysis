@@ -34,6 +34,7 @@ function contractRow(overrides: Partial<RowFacts> = {}): ContractRow {
     periodMatches: true,
     signature: 'signed',
     signatureByClaude: null,
+    vendorSignature: 'signed',
     decision: 'review',
     reasons: [],
     detail: { identityPages: [1], signaturePage: 2, pageKinds: {}, ocrConfidence: {}, signatureSource: null, vendorNote: null },
@@ -71,8 +72,8 @@ function cells(row: ContractRow): Record<string, WorkbookCell> {
 describe('data output workbook', () => {
   test('has the agreed columns, an ALL sheet, then one sheet per vendor folder', () => {
     expect(COLUMNS.map((c) => c.header)).toEqual([
-      'NIK KTP', 'NAMA VENDOR', 'ENTITAS', 'NAMA KARYAWAN', 'POSISI', 'TANGGAL JOIN AWAL',
-      'START PERIODE', 'END PERIODE', 'MONTH', 'SIGN', 'FILE',
+      'NIK KTP', 'NAMA VENDOR', 'ENTITAS', 'NAMA KARYAWAN', 'POSISI',
+      'START PERIODE', 'END PERIODE', 'MONTH', 'SIGN', 'SIGN VENDOR', 'FILE',
     ]);
     const spec = workbookSpec(
       job(file('IMECON/Jan/a.pdf'), file('Bravo/Feb/b.pdf'), file('IMECON/Mar/c.pdf'), file('lepas.pdf')),
@@ -107,14 +108,30 @@ describe('data output workbook', () => {
       ENTITAS: 'SNA',
       'NAMA KARYAWAN': 'Budi Santoso',
       POSISI: 'Kasir',
-      'TANGGAL JOIN AWAL': null,
       'START PERIODE': '2026-01-01',
       'END PERIODE': '2026-03-31',
       MONTH: 3,
       SIGN: 'YES',
+      'SIGN VENDOR': 'YES',
       FILE: 'IMECON/Jan 2026 - Mar 2026/x.pdf',
     });
     expect(Object.values(row).filter((c) => c.check)).toEqual([]);
+  });
+
+  test('SIGN VENDOR follows its own reasons, apart from the employee signature', () => {
+    const vendor = (overrides: Partial<RowFacts>) => cells(contractRow(overrides))['SIGN VENDOR'];
+    expect(vendor({ vendorSignature: 'unsigned' })).toEqual({ value: 'NO' });
+    // the employee's reason leaves the vendor's cell alone, and the vendor's leaves SIGN alone
+    expect(vendor({ reasons: ['signature_not_clear'] })).toEqual({ value: 'YES' });
+    const unclear = contractRow({ reasons: ['vendor_signature_not_clear'] });
+    expect(cells(unclear)['SIGN VENDOR']).toEqual({ value: 'YES', check: 'Kurang jelas; lihat sekilas halaman 2' });
+    expect(cells(unclear).SIGN).toEqual({ value: 'YES' });
+    const differs = vendor({ vendorSignature: 'uncertain', reasons: ['vendor_signature_llm_differs'] });
+    expect(differs?.value).toBeNull();
+    expect(differs?.check).toContain('kolom vendor');
+    expect(vendor({ vendorSignature: 'uncertain' })).toEqual({ value: null, check: 'Belum pasti; lihat halaman 2' });
+    // a row read before the vendor's signature was read: empty, not coloured
+    expect(vendor({ vendorSignature: undefined })).toEqual({ value: null });
   });
 
   test('NAMA VENDOR is the vendor folder, coloured when the document does not show it', () => {

@@ -36,10 +36,20 @@ from copy_to_onedrive import safe_folder  # noqa: E402  (the vendor folder name,
 _state: dict = {}
 
 
-def _init(
-    engine_key: str, threads: int, binarize: bool, claude: bool = False, page_image: bool = False, full_page: bool = False
+def _init(*args) -> None:
+    """The pool's initializer. A failure inside it kills the worker and the pool starts another, forever and without a
+    word (2026-12-09: Claude Code signed out, 15 minutes at 0 files), so it is kept for `_one` to report and the run
+    stops with it."""
+    try:
+        _start(*args)
+    except Exception as exc:  # noqa: BLE001
+        _state["init_error"] = f"{type(exc).__name__}: {exc}"
+
+
+def _start(
+    engine_key: str, threads: int, binarize: bool, claude: bool = False, full_page: bool = False,
+    signature_model: str = "off",
 ) -> None:
-    _state["page_image"] = page_image  # the website's 'claude_page' mode
     _state["full_page"] = full_page  # the removed 'Tanpa OCR' mode (bench/full_page.py): no OCR, Claude reads all
     # below normal: the owner's own apps (Zoom, Word) always come first; Tesseract's processes inherit it
     psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
@@ -62,6 +72,9 @@ def _init(
     _state["engine"] = _Timed(engine)
     settings = load_settings(None)
     settings.decision.allow_auto = True  # as the website runs (ALLOW_AUTO=true)
+    # the signature CNN (website SIGNATURE_MODEL): one thread per worker, the model file in apps/extractor/models
+    settings.signature_model.mode = signature_model  # type: ignore[assignment]
+    settings.signature_model.threads = 1
     _state["settings"] = settings
     _state["extractor"] = _claude_extractor(settings) if claude else None
     second = None
@@ -190,6 +203,8 @@ def _one(item: tuple[str, str]) -> dict:
     from contract_extractor.pipeline import process_file
     from contract_extractor.worker import filename_reply
 
+    if "init_error" in _state:
+        return {"init_error": _state["init_error"]}
     name, vendor = item
     engine: _Timed = _state["engine"]
     me = psutil.Process()
@@ -209,9 +224,7 @@ def _one(item: tuple[str, str]) -> dict:
             data = (PDF_DIR / name).read_bytes()
             result = process_full_pages(data, name, _state["settings"], _state.get("extractor"), vendor)
         else:
-            result = process_file(
-                PDF_DIR / name, _state["settings"], _state["runner"], _state.get("extractor"), vendor, _state["page_image"]
-            )
+            result = process_file(PDF_DIR / name, _state["settings"], _state["runner"], _state.get("extractor"), vendor)
         # As the website's worker: Claude's split of the file name in the 'claude_page' mode, else the local parse.
         reply = {"result": result.model_dump(mode="json"), "filename": filename_reply(result, name)}
     except Exception as exc:  # noqa: BLE001 - one contract failing is a result, not the end of the run
@@ -289,9 +302,12 @@ def main() -> None:
     parser.add_argument("--sample", type=int, help="a fixed random sample of this many contracts (seed 7)")
     parser.add_argument("--form", action="append", choices=["digital", "scan", "photo"])
     parser.add_argument("--gray", action="store_true", help="full read on grayscale, not thresholded, pages")
-    parser.add_argument("--claude", action="store_true", help="Claude as the website's fallback (sends text and crops)")
-    parser.add_argument("--page-image", action="store_true",
-                        help="with --claude: the website's 'claude_page' mode (identity page image, NIK blacked out)")
+    # Since 2026-12-10 the website reads one way (its OCR mode, Claude only on masked text, was removed): Claude reads
+    # the identity page image with the NIK blacked out. Runs made before with --claude alone read that removed way.
+    parser.add_argument("--claude", action="store_true",
+                        help="Claude as the website reads with it: the identity page image (NIK blacked out), crops when unsure")
+    parser.add_argument("--signature-model", choices=["off", "shadow", "assist", "first"], default="first",
+                        help="the signature CNN, as the website's SIGNATURE_MODEL (model file in apps/extractor/models)")
     parser.add_argument("--full-page", action="store_true",
                         help="with --claude: the removed 'Tanpa OCR' mode, whole first and last page to Claude, no OCR")
     parser.add_argument("--tag", default="", help="suffix for the run folder")
@@ -361,7 +377,7 @@ def main() -> None:
     with files_path.open("a", encoding="utf-8") as sink, Pool(
         args.workers,
         initializer=_init,
-        initargs=(args.engine, args.threads, not args.gray, args.claude, args.page_image, args.full_page),
+        initargs=(args.engine, args.threads, not args.gray, args.claude, args.full_page, args.signature_model),
     ) as pool:
         pending: list = []
         queue = list(items)
@@ -384,6 +400,9 @@ def main() -> None:
             for r in done_now:
                 pending.remove(r)
                 record = r.get()
+                if "init_error" in record:  # nothing is written, so the next run reads every contract again
+                    pool.terminate()
+                    raise SystemExit(f"Error: {key}: a worker could not start: {record['init_error']}")
                 sink.write(json.dumps(record, ensure_ascii=False) + "\n")
                 sink.flush()
                 count += 1
@@ -406,7 +425,8 @@ def main() -> None:
         "family": spec.family,
         "gray_input": args.gray,
         "claude": {"model": CLAUDE_MODEL, "effort": CLAUDE_EFFORT} if args.claude else None,
-        "page_image": args.page_image,
+        "page_image": args.claude and not args.full_page,  # Claude always reads the page image since 2026-12-10
+        "signature_model": args.signature_model,
         "full_page": args.full_page,
         "workers": args.workers,
         "threads_per_worker": args.threads,

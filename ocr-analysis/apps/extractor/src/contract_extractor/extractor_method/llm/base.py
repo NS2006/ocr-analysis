@@ -65,12 +65,10 @@ _VERDICTS = ("cocok", "mirip", "tidak_cocok", "tidak_ada")
 @dataclass(frozen=True)
 class FileContext:
     """What the 'claude_page' mode sends beside the document (owner 2026-12-07): the PDF's file name, digit runs
-    masked, and the vendor folder it sits in. Claude splits the file name and judges it against the document. With
-    `entity_page`, the text of a later page naming the client or work location, every number masked (`mask_all_numbers`)."""
+    masked, and the vendor folder it sits in. Claude splits the file name and judges it against the document."""
 
     filename: str
     vendor_folder: str | None = None
-    entity_page: str | None = None
 
 
 class FilenameCheck(BaseModel):
@@ -119,33 +117,27 @@ class ExtractionResult(BaseModel):
     tanggal_selesai: DateAnswer = Field(default_factory=DateAnswer)
     durasi_bulan: MonthsAnswer = Field(default_factory=MonthsAnswer)
     vendor: TextAnswer = Field(default_factory=TextAnswer)  # the employer company; checked against the vendor folder
+    # The 'claude_page' mode (owner 2026-12-08): the person who signs for the vendor, only to find the vendor's signature
+    # on the signature page. Personal data: never stored, logged, or shown.
+    penandatangan_vendor: TextAnswer = Field(default_factory=TextAnswer)
     nama_file: FilenameCheck | None = None  # only when the call was sent a FileContext
     usage: TokenUsage | None = None  # set by the extractor from its provider's report; not part of the model's answer
 
 
 class ImageTask(str, Enum):
-    """A crop the laptop could not settle: the line holding the NIK, or the signature area above the employee's name."""
+    """A crop the laptop could not settle: the signature area above the employee's name, or the one above the vendor
+    signer's (owner 2026-12-08). The NIK line is never sent (owner 2026-12-11: the NIK is read locally only)."""
 
-    NIK = "nik"
     SIGNATURE = "ttd"
+    VENDOR_SIGNATURE = "ttd_vendor"
 
 
 class ImageAnswer(BaseModel):
-    """What the extractor read from one crop. `nik` for the NIK line (16 digits, else null), `status` for the
-    signature area; whatever the task did not ask for stays null."""
+    """What the extractor read from one signature crop."""
 
-    nik: str | None = None
     status: Literal["signed", "unsigned", "unclear"] | None = None
     confidence: float = 0.0
     usage: TokenUsage | None = None  # set by the extractor from its provider's report
-
-    @field_validator("nik", mode="before")
-    @classmethod
-    def _digits(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            value = "".join(value.split())
-            return value if len(value) == 16 and value.isdigit() else None
-        return value
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -180,5 +172,5 @@ class Extractor(Protocol):
 
     def read_page(self, jpegs: list[bytes], context: FileContext | None = None) -> ExtractionResult:
         """The 'claude_page' mode only: the identity page(s) as JPEG images with the NIK blacked out, for the fields
-        the text call reads (no quotes), and with `context` the file name check too. Never called in the OCR mode."""
+        the text call reads (no quotes), and with `context` the file name check too. Never called by the CLI."""
         ...

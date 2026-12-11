@@ -1,0 +1,38 @@
+{
+ "model": "sigcnn SignatureNet (two-stream Lab CNN, adaptive fusion)",
+ "input": {
+  "x": [
+   null,
+   3,
+   128,
+   384
+  ],
+  "has_colour": [
+   null
+  ]
+ },
+ "output": "prob: chance the crop is signed",
+ "parameters": 142994,
+ "checkpoint": "runs\\full-100k\\best.pt",
+ "epoch": 12,
+ "val_metrics": {
+  "val_loss": 0.0245,
+  "val_n": 20169,
+  "val_accuracy": 0.9926,
+  "val_auc": 0.9994,
+  "val_signed_read_unsigned": 97,
+  "val_unsigned_read_signed": 52,
+  "val_signed": 11074,
+  "val_unsigned": 9095
+ },
+ "train_args": {
+  "crops": "../signature-crop-generator/data/crops",
+  "ids": "0-99999",
+  "epochs": 12,
+  "lr": 0.002,
+  "seed": 0
+ },
+ "sha256": "bf80196130c2d6385418acda927bff871228e6e59d2f88a50dedf4ff888a0498",
+ "max_gap_vs_torch": 2.2351741790771484e-08,
+ "opset": 17
+}

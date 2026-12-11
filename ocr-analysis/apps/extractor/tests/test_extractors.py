@@ -144,29 +144,28 @@ def test_image_schemas_are_in_the_subset_the_claude_api_accepts(task):
 
 
 def test_claude_reads_a_crop_as_one_image_at_low_effort():
-    client = FakeAnthropic(text=json.dumps({"nik": "3199 9901 0190 0001", "confidence": 0.9}))
-    answer = ClaudeExtractor(client).read_image(ImageTask.NIK, PNG)
+    client = FakeAnthropic(text=json.dumps({"status": "signed", "confidence": 0.9}))
+    answer = ClaudeExtractor(client).read_image(ImageTask.SIGNATURE, PNG)
 
-    assert (answer.nik, answer.status, answer.confidence) == ("3199990101900001", None, 0.9)
+    assert (answer.status, answer.confidence) == ("signed", 0.9)
     assert answer.usage == TokenUsage(masuk=40, cache_baca=2500, keluar=900)
     [request] = client.requests
     [message] = request["messages"]
     image, text = message["content"]
     assert image == {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "ZmFrZSBwbmcgY3JvcA=="}}
     assert text["type"] == "text" and "Budi" not in text["text"]
-    assert request["system"] == [{"type": "text", "text": IMAGE_PROMPTS[ImageTask.NIK]}]
+    assert request["system"] == [{"type": "text", "text": IMAGE_PROMPTS[ImageTask.SIGNATURE]}]
     assert request["output_config"] == {
-        "effort": IMAGE_EFFORT, "format": {"type": "json_schema", "schema": IMAGE_SCHEMAS[ImageTask.NIK]}
+        "effort": IMAGE_EFFORT, "format": {"type": "json_schema", "schema": IMAGE_SCHEMAS[ImageTask.SIGNATURE]}
     }
     assert request["max_tokens"] == IMAGE_MAX_TOKENS
 
 
-def test_a_crop_answer_keeps_only_what_its_task_asked():
+def test_a_crop_answer_never_carries_a_nik():
+    # No NIK crop is sent since 2026-12-11; digits a model adds to a signature answer are dropped, never kept.
     signature = json.dumps({"status": "signed", "confidence": 0.95, "nik": "3199990101900001"})
     answer = ClaudeExtractor(FakeAnthropic(text=signature)).read_image(ImageTask.SIGNATURE, PNG)
-    assert (answer.status, answer.nik) == ("signed", None)
-    short = ClaudeExtractor(FakeAnthropic(text=json.dumps({"nik": "31999901", "confidence": 0.9})))
-    assert short.read_image(ImageTask.NIK, PNG).nik is None  # not 16 digits: no NIK
+    assert answer.status == "signed" and "3199990101900001" not in answer.model_dump_json()
 
 
 def test_a_refused_crop_still_reports_its_tokens():
@@ -177,7 +176,7 @@ def test_a_refused_crop_still_reports_its_tokens():
 
 def test_gemini_reads_no_crops():
     with pytest.raises(ExtractorError) as caught:
-        GeminiVertexExtractor(FakeGenai(), "gemini-x").read_image(ImageTask.NIK, PNG)
+        GeminiVertexExtractor(FakeGenai(), "gemini-x").read_image(ImageTask.SIGNATURE, PNG)
     assert caught.value.kind == "image_unsupported"
 
 

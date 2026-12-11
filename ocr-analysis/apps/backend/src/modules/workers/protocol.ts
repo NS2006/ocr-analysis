@@ -1,7 +1,7 @@
 // What `contract-extractor serve-stdio` sends back (see apps/extractor/src/contract_extractor/worker.py).
 // Only the fields the website reads are typed; the rest of FileResult is ignored.
 
-import type { Decision, ExtractorState, SignatureStatus, StartMode } from '@contract-ocr/shared-types';
+import type { Decision, ExtractorState, SignatureStatus } from '@contract-ocr/shared-types';
 
 export interface ExtractorPeriod {
   tanggal_mulai: string | null;
@@ -18,12 +18,14 @@ export interface ExtractorFileResult {
   entitas_dokumen?: string | null; // with the file name sent to Claude: the client or work location the document prints
   confidence?: Record<string, number>;
   status_ttd: SignatureStatus | null;
+  status_ttd_vendor?: SignatureStatus | null; // the vendor's signature, since 2026-12-08
   keputusan: Decision;
   flags: string[];
   catatan_vendor: string | null;
   log: {
     p_id: number[];
     p_ttd: number | null;
+    p_ttd_vendor?: number | null; // the page the vendor's signature was read on, since 2026-12-08
     jenis_halaman: Record<string, string>;
     ocr_conf: Record<string, number>;
     periode_regex: (ExtractorPeriod & { ambigu?: boolean }) | null; // ambigu: conflicting candidates, left empty
@@ -94,6 +96,6 @@ export interface ExtractorClient {
   /** Whether the latest worker to start has Claude helping (its ready message says so); null before any has. */
   claude(): boolean | null;
   /** `vendor`: the vendor folder the file sits in, checked against the document; null skips that check. */
-  extract(filename: string, data: Uint8Array, vendor?: string | null, mode?: StartMode): Promise<ExtractorReply>;
+  extract(filename: string, data: Uint8Array, vendor?: string | null): Promise<ExtractorReply>;
   close(): Promise<void>;
 }

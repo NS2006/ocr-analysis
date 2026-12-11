@@ -1,5 +1,5 @@
 import type { Subprocess } from 'bun';
-import type { ExtractorState, StartMode } from '@contract-ocr/shared-types';
+import type { ExtractorState } from '@contract-ocr/shared-types';
 import { type ExtractorClient, ExtractorFailure, type ExtractorReply } from './protocol.ts';
 
 export interface PoolOptions {
@@ -100,14 +100,13 @@ class Worker {
     data: Uint8Array,
     timeoutMs: number,
     vendor: string | null = null,
-    mode: StartMode = 'ocr',
   ): Promise<ExtractorReply> {
     this.state = 'busy';
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.fail('timeout'), timeoutMs);
       this.pending = { id, resolve, reject, timer };
       try {
-        const header = { id, filename, size: data.byteLength, ...(vendor ? { vendor } : {}), mode };
+        const header = { id, filename, size: data.byteLength, ...(vendor ? { vendor } : {}) };
         this.proc.stdin.write(`${JSON.stringify(header)}\n`);
         this.proc.stdin.write(data);
         void this.proc.stdin.flush();
@@ -237,9 +236,9 @@ export class WorkerPool implements ExtractorClient {
     return new Promise((resolve, reject) => this.waiting.push({ resolve, reject }));
   }
 
-  async extract(filename: string, data: Uint8Array, vendor: string | null = null, mode: StartMode = 'ocr'): Promise<ExtractorReply> {
+  async extract(filename: string, data: Uint8Array, vendor: string | null = null): Promise<ExtractorReply> {
     const worker = await this.acquire();
-    const reply = await worker.send(this.nextId++, filename, data, this.options.timeoutMs, vendor, mode);
+    const reply = await worker.send(this.nextId++, filename, data, this.options.timeoutMs, vendor);
     this.release(worker);
     return reply;
   }

@@ -113,26 +113,6 @@ def test_without_a_second_reader_nothing_changes():
     assert result.log.nik.pembaca_kedua is None
 
 
-def test_an_agreed_nik_is_not_sent_to_the_extractor(monkeypatch):
-    monkeypatch.setattr(pipeline, "_page_image", lambda renderer, page, ocr: np.full((1100, 850), 255, np.uint8))
-
-    class CropReader:
-        name = "fake-llm"
-        crops: list = []
-
-        def read_image(self, task, png):
-            self.crops.append(task)
-            return ImageAnswer(nik=EMPLOYEE_NIK)
-
-    first = scanned(f"NIK : {EMPLOYEE_NIK}")
-    for again, sent in ((scanned(f"NIK : {EMPLOYEE_NIK}"), []), (scanned(f"NIK : {OTHER_NIK}"), [ImageTask.NIK])):
-        level, result, _ = second_read(first, again)
-        reader = CropReader()
-        reader.crops = []
-        pipeline._read_nik_crop(b"", result, pipeline._PagesRead({}, [first]), reader, None, level)
-        assert reader.crops == sent  # the crop goes only when the two engines did not agree
-
-
 def test_a_low_confidence_title_is_read_again_and_marked_when_both_engines_agree():
     _, result, runner = second_read(scanned(POSITION, conf=0.6), scanned(POSITION))
     assert result.posisi == "Admin Gudang" and result.log.posisi.pembaca_kedua == "sama" and runner.calls == [1]

@@ -141,7 +141,7 @@ def test_a_crop_goes_in_as_one_stream_json_message_through_stdin():
     cli = FakeCli(stdout=_stream({"type": "system", "subtype": "init"}, {"type": "assistant"}, result))
     answer = ClaudeCodeExtractor(CLI, run=cli).read_image(ImageTask.SIGNATURE, PNG)
 
-    assert (answer.status, answer.confidence, answer.nik) == ("unsigned", 0.85, None)
+    assert (answer.status, answer.confidence) == ("unsigned", 0.85)
     assert answer.usage == TokenUsage(masuk=30, cache_tulis=2000, keluar=700)
     [call] = cli.calls
     argv = call["argv"]
@@ -166,7 +166,7 @@ def test_a_crop_goes_in_as_one_stream_json_message_through_stdin():
 )
 def test_a_crop_run_without_an_answer_is_an_extractor_error(stdout, kind):
     with pytest.raises(ExtractorError) as caught:
-        ClaudeCodeExtractor(CLI, run=FakeCli(stdout=stdout)).read_image(ImageTask.NIK, PNG)
+        ClaudeCodeExtractor(CLI, run=FakeCli(stdout=stdout)).read_image(ImageTask.SIGNATURE, PNG)
     assert caught.value.kind == kind
 
 

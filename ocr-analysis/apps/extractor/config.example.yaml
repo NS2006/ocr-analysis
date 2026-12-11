@@ -45,6 +45,20 @@ extractor:
   vertex_location: null  # gemini-vertex; bisa juga lewat env GOOGLE_CLOUD_LOCATION
   claude_code_cmd: null  # claude-code; path claude.exe bila tidak di PATH; bisa juga lewat env CLAUDE_CODE_CMD
 
+signature_model:
+  # Model CNN tanda tangan (signature-cnn-model/ di root repo), dijalankan lokal di CPU lewat onnxruntime pada potongan
+  # berwarna tiap tempat tanda tangan. Dilatih hanya dengan potongan sintetis, belum dikalibrasi pada kontrak asli.
+  # off: tidak dijalankan. shadow: hasilnya dicatat di log saja. assist: juga memastikan tanda tangan yang belum pasti
+  # bila model yakin (>= signed_at atau <= unsigned_at), sebelum potongan dikirim ke extractor; tidak pernah
+  # membalik hasil lokal yang sudah signed/unsigned. first: model yang memutuskan setiap tempat tanda tangan bila
+  # yakin; yang belum pasti (atau bila model tidak bisa jalan) ke extractor; hasil pemeriksaan tinta lokal hanya dicatat.
+  # CLI ini tetap off secara default; website memakai first bila SIGNATURE_MODEL kosong (sejak 2026-12-11).
+  mode: off
+  model_path: null       # file .onnx; atau env SIGNATURE_MODEL_PATH; default apps/extractor/models/signature-cnn.onnx
+  signed_at: 0.95
+  unsigned_at: 0.05
+  threads: 1
+
 decision:
   # false: file yang semua komponennya hijau tetap masuk review (flag auto_disabled).
   # Ubah ke true hanya setelah ambang dikalibrasi di test set Fase 0.

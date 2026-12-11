@@ -7,6 +7,7 @@ Sistem tidak pernah memilih tinta terbesar di halaman: jangkar tidak ditemukan b
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -22,14 +23,17 @@ from contract_extractor.extractor_method.pattern.filename import normalize_name,
 from contract_extractor.signature.ink import (
     FAINT_STROKE_CONTRAST,
     SIGNED_STROKES,
+    STAMP_RADIUS,
     STROKE_CONTRAST,
     TEXT_BOX_MIN_CONF,
     UNSIGNED_STROKES,
     InkFeatures,
     StrokeFeatures,
+    company_stamps,
     ink_verdict,
     measure_ink,
     measure_strokes,
+    stamp_marks,
 )
 from contract_extractor.document.pages.page_selection import signature_block
 
@@ -38,6 +42,15 @@ EMPLOYEE_LABELS = ("pihak kedua", "tenaga kerja", "karyawan", "pekerja")
 # cannot read the printed name under a signature.
 EMPLOYEE_HEADINGS = ("yang menerima",)
 _COMPANY_LABEL = re.compile(r"^(?:pihak pertama|pengusaha|perusahaan|direktur|pt)$")
+# The vendor's own column (owner 2026-12-08): a heading over its signing space when the signer's name is not found.
+VENDOR_LABELS = ("pihak pertama", "pengusaha", "perusahaan")
+# Without any of those labels, the vendor's column is often headed by the company's own name, under "(Ditandatangani)
+# untuk dan atas nama" or alone; when a stamp and the signature cover the signer's printed name, that heading is the
+# only anchor left (2026-12-10: 27 of the 973 synthetic scans and photos found no vendor block, 25 of them stamped).
+# The company's name is looked for first, as the line right over the signing space; the phrase when it is not read.
+VENDOR_HEADINGS = ("untuk dan atas nama",)
+_LEGAL_FORM = re.compile(r"^(?:pt|cv|ud|pd)\s+|\s+tbk$")
+COMPANY_MIN_LETTERS = 5  # a short code (`CWS`) is no name to look for: it matches stray letters under a stamp
 
 NAME_MATCH_MIN = 85
 LABEL_MATCH_MIN = 85  # OCR can merge or garble a label under a signature stroke (`PIHAKKEDUA`)
@@ -111,6 +124,9 @@ class SignatureResult:
     annotations_outside_roi: int = 0
     candidates: int = 0
     meterai: int = 0  # meterai stamps inside the measured ROI
+    # With `ink_free` (the CNN-first mode, owner 2026-12-11): every signing area the layout offers, as page fractions,
+    # for the CNN to read; `roi` is the first of them. Empty otherwise.
+    areas: tuple[tuple[float, float, float, float], ...] = ()
 
     @property
     def anchor_found(self) -> bool:
@@ -227,12 +243,12 @@ def _label_score(text: str, accept: re.Pattern[str] | tuple[str, ...]) -> float:
     return best
 
 
-def _phrase_boxes(zone: list[Line], accept: re.Pattern[str] | tuple[str, ...]) -> list[Box]:
+def _phrase_boxes(zone: list[Line], accept: re.Pattern[str] | tuple[str, ...], max_len: int = 3) -> list[Box]:
     """Label boxes, one per label occurrence: overlapping windows on a line keep only the best match."""
     boxes: list[Box] = []
     for line in zone:
         found: list[tuple[float, Box]] = []
-        for group in _windows(line, 3):
+        for group in _windows(line, max_len):
             text = normalize_name(" ".join(w.text for w in group))
             score = _label_score(text, accept) if text else 0.0
             if score:
@@ -243,6 +259,27 @@ def _phrase_boxes(zone: list[Line], accept: re.Pattern[str] | tuple[str, ...]) -
                 kept.append(box)
         boxes.extend(sorted(kept, key=lambda b: b.x0))
     return boxes
+
+
+def _heading_boxes(zone: list[Line], headings: tuple[str, ...]) -> list[Box]:
+    """The boxes of the first of `headings` found in the block, so a company name under "untuk dan atas nama" is one
+    heading, not two stacked labels."""
+    for heading in headings:
+        boxes = _phrase_boxes(zone, (heading,), len(heading.split()) + 1)
+        if boxes:
+            return boxes
+    return []
+
+
+def company_headings(names: tuple[str | None, ...]) -> tuple[str, ...]:
+    """The vendor's names as headings to look for: without the legal form (OCR splits or drops `PT.`), long enough to
+    tell apart from stray letters."""
+    found: list[str] = []
+    for name in names:
+        core = _LEGAL_FORM.sub("", normalize_name(name or "")).strip()
+        if len(core.replace(" ", "")) >= COMPANY_MIN_LETTERS and core not in found:
+            found.append(core)
+    return tuple(found)
 
 
 def _median_word_height(page: PageText) -> float:
@@ -350,6 +387,26 @@ def roi_above(name: Box, page: PageText, labels: list[Box], company: list[Box], 
     return _own_column(Box(x0, max(0.0, top), x1, name.bottom), name, labels)
 
 
+def _up_to_label(name: Box, roi: Box, labels: list[Box], heads: list[Box]) -> Box | None:
+    """The ROI stretched up to the party's own label above the name in its column, when a line between them bounded it
+    lower. On a real vendor contract (2026-12-08) a word OCR read off the company stamp, between `PIHAK PERTAMA` and
+    the signer's name, cut the ROI off under the signature, which then read unsigned, and so did the crop of it."""
+    above = [
+        label
+        for label in labels
+        if label.bottom <= name.top - MIN_SIGN_SPACE * name.height
+        and label.x1 > roi.x0
+        and label.x0 < roi.x1
+        and name.bottom - label.bottom <= LABEL_REACH * name.height
+    ]
+    if not above:
+        return None
+    top = max(label.bottom for label in above)
+    if top >= roi.top - name.height:
+        return None  # the label already bounds it
+    return _own_column(Box(roi.x0, top, roi.x1, roi.bottom), name, heads)
+
+
 def signing_band(name: Box, roi: Box, captions: list[Box] | None = None) -> Box:
     """The ROI's strip right above the printed name, MIN_SIGN_SPACE name heights tall. Printed-looking words there are
     a signature OCR read as text (a script font, neat handwriting) or an e-signature caption, so their boxes do not
@@ -369,14 +426,16 @@ def roi_below(name: Box, page: PageText, company: list[Box], runs: list[Box]) ->
 
 
 def label_roi(
-    labels: list[Box], page: PageText, heads: list[Box], company: list[Box]
+    labels: list[Box], page: PageText, heads: list[Box], company: list[Box], heading: bool = False
 ) -> tuple[Box, Box | None] | None:
     """Secondary anchor, when no printed name matched: between two stacked employee labels, or by a single one.
 
     A single label is a heading over the signing space when a line follows it in its column (the printed name OCR
     could not match): the ROI runs down to that line. With nothing below, a line right above it makes it a title under
     the printed name, and the signature goes above that line as above a name; on 300 synthetic contracts four signed
-    ones read unsigned when the ROI went below a title. Returns the ROI and the line taken for the printed name."""
+    ones read unsigned when the ROI went below a title. A `heading` (`_heading_boxes`) is never such a title: the line
+    above a company name heading is "untuk dan atas nama", and taking it for a name put the ROI above the whole block
+    (2026-12-10, 3 of 31 synthetic pages). Returns the ROI and the line taken for the printed name."""
     for upper in labels:
         for lower in labels:
             stacked = lower.top > upper.bottom + upper.height and lower.x0 < upper.x1 and upper.x0 < lower.x1
@@ -398,7 +457,7 @@ def label_roi(
         name = min(below, key=lambda h: h.top)
         return _own_column(Box(x0, label.bottom, x1, name.bottom), label, heads), name
     over = [h for h in column if h.bottom <= label.top and label.top - h.bottom <= TITLE_GAP * label.height]
-    if over:
+    if over and not heading:
         name = max(over, key=lambda h: h.bottom)
         return roi_above(name, page, heads, company), name
     bottom = min(page.height, label.bottom + ROI_HEIGHT * label.height)
@@ -465,6 +524,23 @@ def _ink(
     # a thin signature in it fell under SIGNED_INK, so its ink share counts against the default height at most.
     area = crop.shape[1] * min(crop.shape[0], ROI_HEIGHT * pixels.word_height)
     return measure_ink(crop, pixels.threshold, pixels.word_height, local, area, _rule_px(rule_width, page, pixels))
+
+
+def _stamps_near(roi: Box, page: PageText, pixels: _Pixels) -> list[tuple[float, float, float]]:
+    """Round company stamps whose disc reaches into the ROI, in image pixels. They are looked for in the ROI and a
+    stamp's width around it, since a stamp is often centred above or beside the signing space."""
+    h, w = pixels.image.shape
+    fx0, ft, fx1, fb = _fractions(roi, page.width, page.height)
+    reach = 2 * STAMP_RADIUS[1] * h
+    x0, y0 = max(0, int(fx0 * w - reach)), max(0, int(ft * h - reach))
+    x1, y1 = min(w, int(fx1 * w + reach)), min(h, int(fb * h + reach))
+    found = company_stamps(pixels.image[y0:y1, x0:x1], (STAMP_RADIUS[0] * h, STAMP_RADIUS[1] * h))
+    rx0, ry0, rx1, ry1 = fx0 * w, ft * h, fx1 * w, fb * h
+    return [
+        (x0 + cx, y0 + cy, r)
+        for cx, cy, r in found
+        if math.hypot(max(rx0 - (x0 + cx), 0, (x0 + cx) - rx1), max(ry0 - (y0 + cy), 0, (y0 + cy) - ry1)) < r
+    ]
 
 
 @dataclass(frozen=True)
@@ -575,6 +651,16 @@ def _judge(
 ) -> _Verdict:
     """The ink verdict; on a scan or photo it leaves uncertain without a signing object, the stroke check decides when
     it is sure. Its decisions are never a clear margin, so they stay yellow."""
+    stamps = [] if native else _stamps_near(roi, page, pixels)
+    if stamps:
+        # The stamp's own marks are taken out, and what is left is judged. A pen kept wholly on the stamp cannot be told
+        # from its lettering here, so a block with nothing signed left is left to a person or the crop, never read
+        # unsigned.
+        seen = replace(pixels, image=np.where(stamp_marks(pixels.image, stamps, pixels.text_boxes), np.uint8(255), pixels.image))
+        verdict = _judge_ink(roi, page, seen, objects, native, meterai, band, rule_width)
+        if verdict.status is SignatureStatus.SIGNED:
+            return verdict
+        return replace(verdict, status=SignatureStatus.UNCERTAIN, source=None, clear=False)
     verdict = _judge_ink(roi, page, pixels, objects, native, meterai, band, rule_width)
     if native or anchor is None or verdict.status is not SignatureStatus.UNCERTAIN or verdict.object_found:
         return verdict
@@ -641,6 +727,28 @@ def _confidence(status: SignatureStatus, clear: bool, native: bool) -> float:
     return 0.5
 
 
+def detect_vendor_signature(
+    page: PageText,
+    native: bool,
+    image: np.ndarray,
+    objects: PageObjects | None,
+    signer: str | None,
+    employee: tuple[str, ...] = EMPLOYEE_LABELS,
+    meterai: list[Box] | None = None,
+    company: tuple[str | None, ...] = (),
+    ink_free: bool = False,
+) -> SignatureResult:
+    """The vendor's signature (owner 2026-12-08), found as the employee's is: above the printed name of the person who
+    signs for the vendor (`signer`, read by Claude from the identity page), else by the vendor's own label, else by its
+    heading: the company's name (`company`, the names the vendor goes by) or "untuk dan atas nama". The employee's
+    labels bound its column, as the company's bound the employee's."""
+    headings = (*company_headings(company), *VENDOR_HEADINGS)
+    return detect_signature(
+        page, native, image, objects, signer, VENDOR_LABELS, meterai, (*employee, *EMPLOYEE_HEADINGS), headings, True,
+        ink_free,
+    )
+
+
 def detect_signature(
     page: PageText,
     native: bool,
@@ -649,19 +757,33 @@ def detect_signature(
     employee_name: str | None,
     labels: tuple[str, ...] = EMPLOYEE_LABELS,
     meterai: list[Box] | None = None,
+    others: re.Pattern[str] | tuple[str, ...] = _COMPANY_LABEL,
+    headings: tuple[str, ...] = EMPLOYEE_HEADINGS,
+    up_to_label: bool = False,
+    ink_free: bool = False,
 ) -> SignatureResult:
     """`image` is the P_ttd render whose pixels line up with `page` coordinates (straightened for scans), with any
     meterai's own colours already turned white (its whole box on a page without colour, a pen inside it too);
-    `meterai` holds the stamps' boxes as page fractions."""
+    `meterai` holds the stamps' boxes as page fractions. `employee_name` and `labels` are the signing party's printed
+    name and labels; `others` are the other party's labels, which bound its column, and `headings` the signing party's
+    column headings, an anchor when no label is found. `up_to_label` (the vendor's check): a name-anchored ROI that
+    reads unsigned is measured again up to the party's own label above the name (`_up_to_label`).
+
+    `ink_free` (CNN-first mode, owner 2026-12-11): the ink check no longer chooses the signing area. Every area the
+    layout offers goes to `areas` for the CNN: above each printed name, also as wide as a signature for a short name,
+    and for the vendor up to its own label; never the area below the name. Two printed names whose areas read
+    differently keep their areas instead of leaving none. The ink verdict of the first area is still returned, for the
+    log and for a signed signature field (`SOURCE_DIGITAL`), which stays signed."""
     stamps = meterai or []
     zone = signature_block(page)
-    company = _phrase_boxes(zone, _COMPANY_LABEL)
+    company = _phrase_boxes(zone, others)
     employee = _phrase_boxes(zone, labels)
     pixels = _pixels(page, image, native)
     heads, captions = _column_runs(zone, _median_word_height(page))
     heads += employee  # a matched label counts even when OCR garbled it
 
     verdicts: list[_Verdict] = []
+    areas: list[Box] = []
     anchor: str | None = None
     names = name_anchors(zone, employee_name) if employee_name else []
     # A name match right above another in its column is the signature itself (a script font, the name written out),
@@ -683,6 +805,18 @@ def detect_signature(
             roi = roi_above(name, page, heads, company)
             band = signing_band(name, roi, captions)
             verdict = _judge(roi, page, pixels, objects, native, stamps, band, anchor=above)
+            tall = _up_to_label(name, roi, employee, heads) if up_to_label else None
+            if ink_free:
+                wide = roi_above(name, page, heads, company, wide=True)
+                areas.extend([roi, *([tall] if tall is not None else []), *([wide] if wide.width > roi.width else [])])
+                verdicts.append(verdict)
+                continue
+            if verdict.status is SignatureStatus.UNSIGNED and not verdict.object_found and tall is not None:
+                second = _judge(tall, page, pixels, objects, native, stamps, signing_band(name, tall, captions), anchor=above)
+                if second.status is not SignatureStatus.UNSIGNED:
+                    # A line between the label and the name bounded the ROI under the signature: a person or the crop
+                    # decides, never this retry alone.
+                    verdict = replace(second, status=SignatureStatus.UNCERTAIN, source=None, clear=False)
             if verdict.status is SignatureStatus.UNSIGNED and not verdict.object_found:
                 # Nothing above the name: a short name's signature may lie beside the ROI, or one is written below.
                 wide = roi_above(name, page, heads, company, wide=True)
@@ -697,13 +831,16 @@ def detect_signature(
                         break
             verdicts.append(verdict)
     else:
-        found = label_roi(employee or _phrase_boxes(zone, EMPLOYEE_HEADINGS), page, heads, company)
+        found = label_roi(employee, page, heads, company) if employee else None
+        if not employee:
+            found = label_roi(_heading_boxes(zone, headings), page, heads, company, heading=True)
         if found is not None:
             anchor = ANCHOR_LABEL
             roi, printed = found
             band = signing_band(printed, roi, captions) if printed else None
             printed_anchor = _Anchor(printed, False, employee_name) if printed else None
             verdicts.append(_judge(roi, page, pixels, objects, native, stamps, band, anchor=printed_anchor))
+            areas.append(roi)
 
     outside = 0
     if objects is not None and objects.width:
@@ -717,6 +854,25 @@ def detect_signature(
     if not verdicts:
         return SignatureResult(SignatureStatus.UNCERTAIN, None, None, False, 0.0, annotations_outside_roi=outside)
 
+    if ink_free:
+        # a signed signature field in any area leads, so it stays signed; the areas keep their order otherwise
+        first = next((v for v in verdicts if v.source == SOURCE_DIGITAL), verdicts[0])
+        first_roi = _frac_box(first.roi, page.width, page.height)
+        status = first.status if all(v.status is first.status for v in verdicts) else SignatureStatus.UNCERTAIN
+        clear = first.clear and anchor == ANCHOR_NAME and status is first.status
+        return SignatureResult(
+            status,
+            first.source if status is first.status else None,
+            anchor,
+            clear,
+            _confidence(status, clear, native),
+            _fractions(first.roi, page.width, page.height),
+            first.features,
+            outside,
+            len(verdicts),
+            sum(1 for m in stamps if m.intersects(first_roi)),
+            tuple(_fractions(a, page.width, page.height) for a in ([first.roi] + [a for a in areas if a != first.roi])),
+        )
     first = verdicts[0]
     first_roi = _frac_box(first.roi, page.width, page.height)
     in_roi = sum(1 for m in stamps if m.intersects(first_roi))

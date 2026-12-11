@@ -1,0 +1,16 @@
+[project]
+name = "signature-crop-generator"
+version = "0.1.0"
+description = "Synthetic, labelled signature crops for the signature CNN"
+requires-python = ">=3.11"
+dependencies = ["numpy", "opencv-python-headless", "pillow"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

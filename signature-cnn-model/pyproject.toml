@@ -1,0 +1,11 @@
+[project]
+name = "signature-cnn-model"
+version = "0.1.0"
+description = "Two-stream CNN with adaptive fusion that tells whether a signature crop is signed (synthetic data only)"
+requires-python = ">=3.11"
+# Run with the root .venv; torch is added there in its CUDA 12.6 build (see README). Deployment uses ONNX on CPU.
+dependencies = ["torch>=2.14", "numpy>=2.4", "opencv-python-headless>=4.14"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

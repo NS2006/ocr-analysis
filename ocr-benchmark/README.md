@@ -345,11 +345,15 @@ Score runs and write the summary:
 .venv/Scripts/python -m bench.report
 ```
 
-Claude as the website's fallback (`--claude`, through the Claude Code login set in `CLAUDE_CODE_CMD` of
-`../ocr-analysis/apps/backend/.env`; it sends masked text and crops to Claude, synthetic contracts only):
+Claude as the website reads with it (`--claude`, through the Claude Code login set in `CLAUDE_CODE_CMD` of
+`../ocr-analysis/apps/backend/.env`; synthetic contracts only). Since 2026-12-10 the website has one read mode, so
+`--claude` is the 'Claude baca halaman' flow: the identity page image with the NIK blacked out (a native PDF's masked
+text), plus a signature crop when the CNN is unsure (NIK crops too until 2026-12-11). The `--page-image` flag is gone; runs made before with `--claude`
+alone read the removed OCR mode, whose results stay above. `--signature-model off|shadow|assist|first` runs the
+signature CNN as the website's `SIGNATURE_MODEL` does (default `first`, as on the website since 2026-12-11):
 
 ```bash
-./tools/queue.sh "rapid_second --claude --form scan --form photo --workers 5 --tag img-claude"
+./tools/queue.sh "rapid_second --claude --form scan --form photo --workers 8 --signature-model first --tag img-claude-page-cnn"
 ```
 
 Several setups side by side on the same contracts, benchmark runs or website reports (`label=source`, the first one

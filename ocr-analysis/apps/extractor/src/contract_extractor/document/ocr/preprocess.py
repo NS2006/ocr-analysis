@@ -55,6 +55,18 @@ def deskew(gray: np.ndarray, angle: float) -> np.ndarray:
     return cv2.warpAffine(gray, matrix, (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
 
 
+def deskew_region(image: np.ndarray, angle: float, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+    """The pixels [y0:y1, x0:x1] of `deskew(image, angle)`, grey or colour, without turning the whole page: only the
+    region is computed, the same as cutting it from the turned page."""
+    if abs(angle) < 0.1 or abs(angle) > MAX_DESKEW_DEG:
+        return image[y0:y1, x0:x1]
+    h, w = image.shape[:2]
+    matrix = cv2.getRotationMatrix2D((w / 2, h / 2), -angle, 1.0)
+    matrix[:, 2] -= (x0, y0)
+    border = (255,) * (image.shape[2] if image.ndim == 3 else 1)
+    return cv2.warpAffine(image, matrix, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR, borderValue=border)
+
+
 def binarize(gray: np.ndarray) -> np.ndarray:
     block = max(15, (gray.shape[1] // 80) | 1)  # odd, scales with resolution
     return cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block, 15)

@@ -52,9 +52,10 @@ function setup() {
     if (!gates.has(name)) gates.set(name, new Promise<void>((resolve) => opened.set(name, resolve)));
     return gates.get(name)!;
   };
+  const claude = { on: true };
   const extractor: ExtractorClient = {
     status: () => ({ state: 'ready', error: null, workers: 1 }),
-    claude: () => true,
+    claude: () => claude.on,
     close: async () => {},
     extract: async (filename) => {
       calls.push(filename);
@@ -71,7 +72,7 @@ function setup() {
   };
   const service = new JobService(new LocalFolderSource(root), extractor, 1024 * 1024, 1);
   const status = async (job: Job) => (await service.get(job.id)).status;
-  return { service, calls, fails, release, status };
+  return { service, calls, fails, release, status, claude };
 }
 
 async function until(check: () => boolean | Promise<boolean>): Promise<void> {
@@ -113,7 +114,8 @@ describe('the run queue', () => {
     expect(await service.history(0, 5, { q: 'PENGUJI A' })).toMatchObject({ jobs: [{ id: a.id }], total: 1 });
     expect((await service.history(0, 5, { status: 'active' })).total).toBe(0);
     const both = (await service.history(0, 5)).jobs;
-    expect((await service.history(0, 5, { status: 'done', mode: 'ocr', outcome: 'check' })).total).toBe(both.filter((j) => j.check > 0).length);
+    expect((await service.history(0, 5, { status: 'done', mode: 'claude_page', outcome: 'check' })).total).toBe(both.filter((j) => j.check > 0).length);
+    expect((await service.history(0, 5, { mode: 'ocr' })).total).toBe(0); // the removed mode still filters, finding none
     expect((await service.history(0, 5, { outcome: 'failed' })).total).toBe(both.filter((j) => j.failed > 0).length);
     expect((await service.history(0, 5, { from: new Date(Date.now() + 60_000).toISOString() })).total).toBe(0);
     expect((await service.history(0, 5, { to: new Date(Date.now() + 60_000).toISOString() })).total).toBe(2);
@@ -151,7 +153,7 @@ describe('the run queue', () => {
     await until(async () => (await status(a)) === 'done' && (await status(b)) === 'done');
 
     const latest = (await service.latest('V/X/x1.pdf'))!;
-    expect(latest.run).toMatchObject({ jobId: a.id, by: 'Penguji A', mode: 'ocr', status: 'done' }); // who read it
+    expect(latest.run).toMatchObject({ jobId: a.id, by: 'Penguji A', mode: 'claude_page', status: 'done' }); // who read it
     expect(latest.file).toMatchObject({ path: 'V/X/x1.pdf', state: 'done' });
     expect(latest.file.readIn).toBeUndefined();
     expect(latest.nik).toBeNull();
@@ -269,10 +271,11 @@ describe('the run queue', () => {
     ]);
   });
 
-  test('runs that read differently never share results', async () => {
-    const { service, calls, release, status } = setup();
+  test('runs that read differently never share results: Claude on in one, off in the other', async () => {
+    const { service, calls, release, status, claude } = setup();
     const a = await service.start(X, A);
-    const b = await service.start({ ...X, mode: 'claude_page' }, B);
+    claude.on = false; // Claude went away between the two runs
+    const b = await service.start(X, B);
     expect(b.files.every((f) => !f.waitingFor && !f.readIn)).toBe(true);
     release('x1.pdf', 'x2.pdf');
     await until(async () => (await status(a)) === 'done' && calls.length === 3);

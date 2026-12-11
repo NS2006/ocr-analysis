@@ -27,6 +27,7 @@ function readFile(name: string, fields: Partial<Record<FieldKey, FieldValue>> = 
     end: field('2026-03-31'),
     months: field(3),
     signature: field('YES'),
+    vendorSignature: field('YES'),
     ...fields,
   };
   const row = { fields: all, reasons: ['extractor_disabled'], tokens } as unknown as ContractRow;

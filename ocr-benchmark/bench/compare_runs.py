@@ -15,7 +15,9 @@ import sys
 
 from bench import paths
 
-FIELDS_SHOWN = ["name", "nik", "vendor", "entity", "position", "start", "end", "months", "signature"]
+# SIGN VENDOR (2026-12-09) shows "-" for a run made before the vendor's signature was read; such a run's whole-file
+# counts are over the other fields.
+FIELDS_SHOWN = ["name", "nik", "vendor", "entity", "position", "start", "end", "months", "signature", "vendorSignature"]
 
 
 def _tokens(folder) -> tuple[int, int]:
@@ -71,7 +73,7 @@ def main() -> None:
     print(f"\n{'field: correct / marked / wrong unmarked':42}{'before':>18}{'after':>18}")
     for f in FIELDS_SHOWN:
         fb, fa = b["fields"][f], a["fields"][f]
-        cell = lambda x: f"{x['correct']}/{x['marked']}/{x['wrong_unmarked']}"  # noqa: E731
+        cell = lambda x: f"{x['correct']}/{x['marked']}/{x['wrong_unmarked']}" if x.get("scored", 1) else "-"  # noqa: E731
         print(f"{f:42}{cell(fb):>18}{cell(fa):>18}")
 
 

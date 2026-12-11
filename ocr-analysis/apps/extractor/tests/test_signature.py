@@ -26,6 +26,7 @@ from contract_extractor.signature.ink import (
     SIGNED_STROKES,
     STROKE_CONTRAST,
     UNSIGNED_INK,
+    company_stamps,
     find_meterai,
     ink_verdict,
     measure_ink,
@@ -33,12 +34,14 @@ from contract_extractor.signature.ink import (
     meterai_boxes,
     meterai_boxes_gray,
     meterai_pixels,
+    stamp_marks,
 )
 from contract_extractor.signature.signature import (
     ANCHOR_LABEL,
     ANCHOR_NAME,
     EMPLOYEE_LABELS,
     detect_signature,
+    detect_vendor_signature,
     employee_labels,
     name_anchors,
 )
@@ -561,13 +564,13 @@ def test_signature_image_laid_over_the_meterai_still_counts(tmp_path):
     assert (result.status, result.source) == (SIGNED, "image")
 
 
-def _native_closing_page(tmp_path, rows, box, name="Budi Santoso"):
+def _native_closing_page(tmp_path, rows, box, name="Budi Santoso", ink_free=False):
     """A native closing page from (y, x, text) rows with a vector scribble in `box` (x, y_top, w, h)."""
     pdf = make_pdf(tmp_path / "c.pdf", [("layout", [(x, y, t) for y, x, t in rows])], {0: PageExtras(ops=scribble_ops(box))})
     page = read_document(pdf, 200).texts[0]
     with PageRenderer(pdf) as renderer:
         image = renderer.render_gray(1, 300)
-    return detect_signature(page, True, image, read_page_objects(pdf, 1), name)
+    return detect_signature(page, True, image, read_page_objects(pdf, 1), name, ink_free=ink_free)
 
 
 def test_a_short_name_still_gets_a_roi_as_wide_as_a_signature(tmp_path):
@@ -718,3 +721,215 @@ def test_bold_name_spill_reads_unsigned_unless_the_roi_sits_under_a_signature(sc
     result = detect_signature(page, False, image, None, "Budi Santoso")
     assert result.features is not None and result.features.ink_ratio >= UNSIGNED_INK  # the ink check alone: uncertain
     assert (result.status, result.clear_margin) == (status, False)
+
+
+def _detect_vendor(pdf, signer):
+    page = next(p for p in read_document(pdf, 200).texts if p.number == 5)
+    with PageRenderer(pdf) as renderer:
+        image = renderer.render_gray(5, 300)
+    return detect_vendor_signature(page, True, image, read_page_objects(pdf, 5), signer)
+
+
+@pytest.mark.parametrize(
+    ("marks", "status"),
+    [(("company_vector",), SIGNED), (("vector",), UNSIGNED), (("vector", "company_vector"), SIGNED), ((), UNSIGNED)],
+)
+def test_the_vendor_signature_is_read_above_its_signers_printed_name(tmp_path, marks, status):
+    # Only the employee signed ("vector"): the vendor's column stays unsigned, the employee's pen is not taken for it.
+    result = _detect_vendor(signed_contract_pdf(tmp_path / "c.pdf", *marks), "Andi Wijaya")
+    assert (result.status, result.anchor) == (status, ANCHOR_NAME)
+    assert result.roi is not None and result.roi[2] < 0.5  # the left column, where the vendor signs
+
+
+@pytest.mark.parametrize(("marks", "status"), [(("company_vector",), UNCERTAIN), (("vector",), UNSIGNED)])
+def test_without_the_signers_name_the_vendor_heading_anchors_it_never_clear(tmp_path, marks, status):
+    # The heading's area is as wide as the heading, so a drawn signature in it falls short of the vector rule's length
+    # and reads uncertain, for the website's crop to decide, as the employee's label fallback does.
+    result = _detect_vendor(signed_contract_pdf(tmp_path / "c.pdf", *marks), None)
+    assert (result.status, result.anchor, result.clear_margin) == (status, ANCHOR_LABEL, False)
+    assert result.roi is not None and result.roi[2] < 0.5
+
+
+def test_the_employee_signature_is_never_read_in_the_vendors_column(tmp_path):
+    employee = _detect(signed_contract_pdf(tmp_path / "c.pdf", "company_vector"))
+    assert (employee.status, employee.anchor) == (UNSIGNED, ANCHOR_NAME)
+
+
+def test_a_line_between_the_vendor_heading_and_its_signer_never_hides_the_signature_above_it(tmp_path):
+    # A word read off the company stamp sits between PIHAK PERTAMA and the signer's name, the signature above it: the
+    # ROI it bounds is empty, so the vendor's check measures again up to the heading and leaves it to the crop.
+    rows = [
+        (350.0, 80.0, "PIHAK PERTAMA"),
+        (350.0, 380.0, "PIHAK KEDUA"),
+        (405.0, 80.0, "SEJAHTERA"),
+        (448.0, 80.0, "Andi Wijaya"),
+        (448.0, 380.0, "Budi Santoso"),
+        (462.0, 80.0, "Direktur"),
+        (462.0, 380.0, "Tenaga Kerja"),
+    ]
+    extras = {0: PageExtras(ops=scribble_ops((85.0, 365.0, 70.0, 35.0)))}
+    pdf = make_pdf(tmp_path / "c.pdf", [("layout", [(x, y, t) for y, x, t in rows])], extras)
+    page = read_document(pdf, 200).texts[0]
+    with PageRenderer(pdf) as renderer:
+        image = renderer.render_gray(1, 300)
+    objects = read_page_objects(pdf, 1)
+    vendor = detect_vendor_signature(page, True, image, objects, "Andi Wijaya")
+    assert (vendor.status, vendor.anchor, vendor.clear_margin) == (UNCERTAIN, ANCHOR_NAME, False)
+    assert vendor.roi is not None and vendor.roi[1] < 365.0 / 792  # up to the heading, over the signature
+    # the employee's check keeps its own ROI rules
+    assert detect_signature(page, True, image, objects, "Budi Santoso").status is UNSIGNED
+
+
+# Company stamps (owner 2026-12-09): the stamp's rings and lettering are not a signature, a pen across it is.
+def _stamp(image, cx, cy, r, ink=60):
+    """A round company stamp: outer and inner ring, lettering between them, initials in the middle."""
+    cv2.circle(image, (cx, cy), r, ink, 3)
+    cv2.circle(image, (cx, cy), int(0.66 * r), ink, 2)
+    for k in range(14):
+        a = 2 * np.pi * k / 14
+        x, y = int(cx + 0.83 * r * np.cos(a)), int(cy + 0.83 * r * np.sin(a))
+        cv2.putText(image, "AB"[k % 2], (x - 4, y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.3, ink, 1)
+    cv2.putText(image, "PT", (cx - 14, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, ink, 2)
+    return image
+
+
+def test_a_round_company_stamp_is_found_by_its_outer_ring():
+    [(cx, cy, r)] = company_stamps(_stamp(_blank(400, 400), 200, 200, 60), (35.0, 90.0))
+    assert abs(cx - 200) <= 4 and abs(cy - 200) <= 4 and abs(r - 60) <= 5
+
+
+def test_a_signature_or_printed_lines_are_no_stamp():
+    image = _scribble(_blank(300, 640))
+    cv2.putText(image, "BUDI SANTOSO", (150, 280), cv2.FONT_HERSHEY_SIMPLEX, 1.2, 0, 3)
+    assert company_stamps(image, (35.0, 90.0)) == []
+
+
+def test_the_stamps_own_marks_go_but_a_pen_running_out_of_it_stays():
+    image = _stamp(_blank(400, 500), 200, 200, 60)
+    cv2.line(image, (240, 160), (180, 230), 0, 3)  # lettering-sized stroke inside: part of the stamp
+    xs = np.linspace(150, 420, 120)
+    cv2.polylines(image, [np.stack([xs, 200 + 25 * np.sin(xs / 12)], axis=1).astype(np.int32)], False, 0, 3)
+    marks = stamp_marks(image, [(200.0, 200.0, 60.0)], [])
+    assert marks[140, 200] and marks[260, 200]  # the outer ring
+    letter = image[146:158, 183:196] < 128  # a letter at the top, which the pen does not touch
+    assert letter.any() and marks[146:158, 183:196][letter].all()
+    assert not marks[int(200 + 25 * np.sin(400 / 12)), 400]  # the pen on the paper
+    inside = [(int(200 + 25 * np.sin(x / 12)), int(x)) for x in (170, 200, 230)]
+    assert not any(marks[y, x] for y, x in inside)  # and where it crosses the stamp
+
+
+STAMP_PAGE_SCALE = 850 / 612  # pixels per point of the 1100 x 850 page images below
+
+
+def _vendor_block_under_a_stamp(signed: bool) -> SignatureStatus:
+    page = page_text(5, flow(["Pasal 10 Penutup"] + [BODY_FILLER] * 6) + signature_rows(350.0))
+    image = np.full((1100, 850), 255, np.uint8)
+    cx, cy = int(115 * STAMP_PAGE_SCALE), int(410 * STAMP_PAGE_SCALE)  # over the signing space above Andi Wijaya
+    _stamp(image, cx, cy, 50)
+    if signed:
+        xs = np.linspace(cx - 30, cx + 140, 120)
+        cv2.polylines(image, [np.stack([xs, cy + 20 * np.sin(xs / 9)], axis=1).astype(np.int32)], False, 20, 3)
+    return detect_vendor_signature(page, False, image, None, "Andi Wijaya")
+
+
+def test_an_unsigned_vendor_block_under_a_company_stamp_is_not_read_signed():
+    # On the 973 synthetic scans and photos (2026-12-09) 18 such blocks read signed with a clear margin.
+    result = _vendor_block_under_a_stamp(signed=False)
+    assert (result.status, result.clear_margin) == (UNCERTAIN, False)
+
+
+def test_a_vendor_signature_across_a_company_stamp_still_reads_signed():
+    assert _vendor_block_under_a_stamp(signed=True).status is SIGNED
+
+
+def _vendor_block_by_its_company_name(signed: bool, phrase: bool, company: tuple[str | None, ...]):
+    """A vendor column headed by the company's name (under "Ditandatangani untuk dan atas nama" when `phrase`), with
+    no PIHAK PERTAMA and no readable signer's name: a stamp and the signature covered it, so OCR read nothing there."""
+    top = 350.0
+    rows = flow(["Pasal 10 Penutup"] + [BODY_FILLER] * 6) + [
+        (top - 28, 50.0, CLOSING_LINE),
+        (top, 50.0, "Jakarta, 1 Januari 2026"),
+        (top + 18, 380.0, "Yang menerima,"),
+        (top + 98, 380.0, "Budi Santoso"),
+        (top + 112, 380.0, "Tenaga Kerja"),
+        (top + 112, 80.0, "Direktur"),
+    ]
+    if phrase:
+        rows += [(top + 18, 60.0, "Ditandatangani untuk dan atas nama"), (top + 32, 80.0, "PT Contoh Sejahtera")]
+    else:
+        rows += [(top + 18, 80.0, "PT Contoh Sejahtera")]
+    image = np.full((1100, 850), 255, np.uint8)
+    if signed:
+        xs = np.linspace(95 * STAMP_PAGE_SCALE, 190 * STAMP_PAGE_SCALE, 120)
+        ys = 425 * STAMP_PAGE_SCALE + 18 * np.sin(xs / 9)
+        cv2.polylines(image, [np.stack([xs, ys], axis=1).astype(np.int32)], False, 20, 3)
+    return detect_vendor_signature(page_text(5, rows), False, image, None, "Andi Wijaya", company=company)
+
+
+@pytest.mark.parametrize("phrase", [True, False])
+def test_the_vendors_company_name_heads_its_signing_space_when_nothing_else_is_read(phrase):
+    # 2026-12-10: 27 of the 973 synthetic scans and photos found no vendor block, 25 of them stamped.
+    company = ("PT. Contoh Sejahtera", None)  # the vendor folder; no name read from the document
+    signed = _vendor_block_by_its_company_name(signed=True, phrase=phrase, company=company)
+    assert (signed.status, signed.anchor, signed.clear_margin) == (SIGNED, ANCHOR_LABEL, False)  # the crop decides
+    assert signed.roi is not None and signed.roi[2] < 0.5 and signed.roi[1] > (350 + 18) / 792  # under the heading
+    unsigned = _vendor_block_by_its_company_name(signed=False, phrase=phrase, company=company)
+    assert (unsigned.status, unsigned.anchor, unsigned.clear_margin) == (UNSIGNED, ANCHOR_LABEL, False)
+
+
+def test_a_company_name_heading_alone_needs_the_vendors_name():
+    found = _vendor_block_by_its_company_name(signed=True, phrase=False, company=())
+    assert (found.status, found.anchor) == (UNCERTAIN, None)
+
+
+def test_a_short_vendor_code_is_no_heading():
+    # A website folder named by a code (`CWS`) would match stray letters under a stamp.
+    found = _vendor_block_by_its_company_name(signed=True, phrase=False, company=("CWS", None))
+    assert found.anchor is None
+
+
+# Ink-free areas (CNN-first mode, owner 2026-12-11): the layout offers the areas, the CNN reads them; the ink check
+# chooses none.
+def test_ink_free_two_printed_names_keep_both_areas_instead_of_none(tmp_path):
+    rows = flow(["Pasal 10 Penutup"] + [BODY_FILLER] * 6) + signature_rows(350.0) + [(600.0, 380.0, "Budi Santoso")]
+    pdf = make_pdf(
+        tmp_path / "c.pdf",
+        [("layout", [(x, y, t) for y, x, t in rows])],
+        {0: PageExtras(ops=scribble_ops((385.0, 408.0, 70.0, 38.0)))},
+    )
+    page = read_document(pdf, 200).texts[0]
+    with PageRenderer(pdf) as renderer:
+        image = renderer.render_gray(1, 300)
+    result = detect_signature(page, True, image, read_page_objects(pdf, 1), "Budi Santoso", ink_free=True)
+    assert (result.status, result.candidates) == (UNCERTAIN, 2)  # the ink readings still differ, for the log
+    assert result.roi is not None and len(result.areas) >= 2 and result.roi == result.areas[0]
+    assert len({a[1] for a in result.areas}) >= 2  # one area above each printed name
+
+
+def test_ink_free_a_short_name_offers_the_usual_and_the_wide_area(tmp_path):
+    rows = _closing_page_with_heading()[:-1] + [(390.0, 380.0, "Ikin")]
+    usual = _native_closing_page(tmp_path, rows, (425.0, 340.0, 65.0, 40.0), name="Ikin")
+    free = _native_closing_page(tmp_path, rows, (425.0, 340.0, 65.0, 40.0), name="Ikin", ink_free=True)
+    assert usual.areas == ()
+    assert len(free.areas) == 2 and free.areas[1][2] - free.areas[1][0] > free.areas[0][2] - free.areas[0][0]
+
+
+def test_ink_free_the_vendor_area_also_reaches_up_to_its_label(tmp_path):
+    rows = [
+        (350.0, 80.0, "PIHAK PERTAMA"),
+        (350.0, 380.0, "PIHAK KEDUA"),
+        (405.0, 80.0, "SEJAHTERA"),
+        (448.0, 80.0, "Andi Wijaya"),
+        (448.0, 380.0, "Budi Santoso"),
+        (462.0, 80.0, "Direktur"),
+        (462.0, 380.0, "Tenaga Kerja"),
+    ]
+    extras = {0: PageExtras(ops=scribble_ops((85.0, 365.0, 70.0, 35.0)))}
+    pdf = make_pdf(tmp_path / "c.pdf", [("layout", [(x, y, t) for y, x, t in rows])], extras)
+    page = read_document(pdf, 200).texts[0]
+    with PageRenderer(pdf) as renderer:
+        image = renderer.render_gray(1, 300)
+    vendor = detect_vendor_signature(page, True, image, read_page_objects(pdf, 1), "Andi Wijaya", ink_free=True)
+    assert vendor.anchor == ANCHOR_NAME
+    assert vendor.roi is not None and vendor.roi[1] > 365.0 / 792  # the usual area first, under the stamp word
+    assert any(area[1] < 365.0 / 792 for area in vendor.areas)  # and the one up to the heading, over the signature

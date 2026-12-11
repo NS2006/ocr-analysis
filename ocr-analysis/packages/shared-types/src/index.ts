@@ -89,7 +89,17 @@ export interface PositionInfo {
 export type Reader = 'claude' | 'pattern';
 
 /** The data-output columns read from a contract, in the Excel's order. */
-export type FieldKey = 'nik' | 'vendor' | 'entity' | 'name' | 'position' | 'start' | 'end' | 'months' | 'signature';
+export type FieldKey =
+  | 'nik'
+  | 'vendor'
+  | 'entity'
+  | 'name'
+  | 'position'
+  | 'start'
+  | 'end'
+  | 'months'
+  | 'signature'
+  | 'vendorSignature';
 
 /** One value as it goes into the Excel. When `check` is set a person compares it with the PDF: the cell is yellow, on
  *  the page and in the Excel, with this note. `basis` says why a value without a check can be trusted. Both are keys
@@ -112,17 +122,16 @@ export interface TokenUsage {
 
 /** What one Claude call for a file was sent: the masked identity-page text, a crop of the NIK line, a crop of the
  *  signature area, the identity page as an image with the NIK blacked out ('page', the claude_page mode), or (old
- *  trial runs only) the first and last page whole ('pages'). */
-export type ClaudeCallKind = 'text' | 'nik' | 'signature' | 'page' | 'pages';
+ *  trial runs only) the first and last page whole ('pages'), or a later page naming the client or work location, every
+ *  number masked ('entity', the claude_page mode). */
+export type ClaudeCallKind = 'text' | 'nik' | 'signature' | 'page' | 'pages' | 'entity';
 
-/** How a job reads its PDFs: 'ocr' (local OCR on this machine, the patterns, Claude helping with masked text and
- *  crops) or 'claude_page' (the same local OCR for the NIK, signature and vendor, while Claude reads the name, period
- *  and job title from the identity page as an image with the NIK blacked out). 'full_page' is the old no-OCR trial
- *  (first and last page whole and unmasked); it can no longer be started, only shown for runs saved before. */
+/** How a saved job read its PDFs. Every new run is 'claude_page' (owner 2026-12-10): the local OCR reads the NIK,
+ *  signature and vendor, while Claude reads the name, period and job title from the identity page as an image with the
+ *  NIK blacked out; with Claude off, everything is read locally. Two modes can no longer be started and are only shown
+ *  for runs saved before: 'ocr' (Claude helping the patterns with masked text, removed 2026-12-10) and 'full_page' (the
+ *  old no-OCR trial, first and last page whole and unmasked). */
 export type ReadMode = 'ocr' | 'claude_page' | 'full_page';
-
-/** The modes a new run can be started in. */
-export type StartMode = Exclude<ReadMode, 'full_page'>;
 
 /** One Claude call for a file and the tokens it used; null when the provider reported none. */
 export interface ClaudeCall {
@@ -165,11 +174,17 @@ export interface ContractRow {
   // Claude's look at a crop of the signature area, sent when the local check was unsure or read a text-layer PDF as
   // unsigned; null when no crop was sent or the call failed.
   signatureByClaude: { status: 'signed' | 'unsigned' | 'unclear'; confidence: number } | null;
+  // The vendor's signature on the same page (2026-12-08), found above its signer's printed name; absent in rows read
+  // before. Its reasons carry the `vendor_` prefix.
+  vendorSignature?: SignatureStatus | null;
   decision: Decision;
   reasons: string[]; // extractor reason codes and flags; the UI translates them
   detail: {
     identityPages: number[];
     signaturePage: number | null;
+    // The page the vendor's signature was read on (2026-12-08): the signature page, or an earlier one when the
+    // signature page holds no vendor block; absent in rows read before.
+    vendorSignaturePage?: number | null;
     pageKinds: Record<string, string>;
     ocrConfidence: Record<string, number>;
     signatureSource: string | null;

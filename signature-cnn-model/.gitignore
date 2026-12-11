@@ -1,0 +1,6 @@
+# Crops cut from synthetic contracts and trained weights: large, and regenerated from the generator's output
+data/
+checkpoints/
+runs/
+*.onnx
+*.pt

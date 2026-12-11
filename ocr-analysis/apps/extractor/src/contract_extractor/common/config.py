@@ -87,6 +87,21 @@ class ExtractorSettings(_Strict):
     claude_code_cmd: Path | None = None  # claude-code only; falls back to CLAUDE_CODE_CMD, then PATH
 
 
+class SignatureModelSettings(_Strict):
+    # The signature CNN (signature-cnn-model/, trained on synthetic crops only, never on real contracts), run on this
+    # machine in onnxruntime on a colour crop of each signing space (the crop the extractor would get, in colour).
+    # off: not run. shadow: run and logged (`log.tanda_tangan.cnn`), nothing decided by it. assist: it also settles a
+    # local reading that is not sure when it is sure itself (`signed_at` or more, `unsigned_at` or less), before any
+    # crop would go to the extractor. first (owner 2026-12-10): it decides every signing space it is sure of, and what
+    # stays unsure (or where it cannot run) goes to the extractor's crop. The local ink check neither decides nor
+    # chooses the signing area (owner 2026-12-11): the CNN reads every area the layout offers; ink is only logged.
+    mode: Literal["off", "shadow", "assist", "first"] = "off"
+    model_path: Path | None = None  # falls back to SIGNATURE_MODEL_PATH, then apps/extractor/models/signature-cnn.onnx
+    signed_at: float = Field(0.95, ge=0.5, le=1.0)
+    unsigned_at: float = Field(0.05, ge=0.0, le=0.5)
+    threads: int = Field(1, ge=1, le=16)
+
+
 class DecisionSettings(_Strict):
     # Auto-pass stays off until the thresholds are calibrated on the Fase 0 test set; until then an
     # all-green file is downgraded to review and flagged `auto_disabled`.
@@ -105,6 +120,7 @@ class Settings(_Strict):
     page_selection: PageSelectionSettings = Field(default_factory=PageSelectionSettings)
     ocr: OcrSettings = Field(default_factory=OcrSettings)
     extractor: ExtractorSettings = Field(default_factory=ExtractorSettings)
+    signature_model: SignatureModelSettings = Field(default_factory=SignatureModelSettings)
     decision: DecisionSettings = Field(default_factory=DecisionSettings)
     output: OutputSettings = Field(default_factory=OutputSettings)
 

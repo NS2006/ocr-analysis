@@ -84,12 +84,14 @@ def score_run(key: str, truths: dict[str, Truth]) -> dict:
             for n in group:
                 cell = scored[n].cells.get(field)
                 if cell is None:
-                    c[MISSING] += 1
+                    # a file not read misses every field; a run from before SIGN VENDOR was read has no such cell
+                    c[MISSING] += scored[n].row is None
                     continue
+                c["scored"] += 1
                 c[cell["verdict"]] += 1
                 c["marked"] += cell["flagged"]
                 c["wrong_unmarked"] += cell["verdict"] != CORRECT and not cell["flagged"]
-            out[field] = {"n": len(group), **{k: c[k] for k in (CORRECT, WRONG, MISSING, UNDECIDED, "marked", "wrong_unmarked")}}
+            out[field] = {"n": len(group), **{k: c[k] for k in (CORRECT, WRONG, MISSING, UNDECIDED, "marked", "wrong_unmarked", "scored")}}
         return out
 
     def files_summary(group: list[str]) -> dict:
@@ -103,7 +105,7 @@ def score_run(key: str, truths: dict[str, Truth]) -> dict:
             "no_yellow_but_wrong": sum(x.ready and not x.all_correct for x in s),
             "wrong_unmarked_values": sum(1 for x in s for c in x.cells.values() if c["verdict"] != CORRECT and not c["flagged"]),
             "values_correct": sum(1 for x in s for c in x.cells.values() if c["verdict"] == CORRECT),
-            "values": len(group) * len(FIELDS),
+            "values": len(group) * len([f for f in FIELDS if any(f in x.cells for x in s)] or FIELDS),
             "decisions": dict(decisions),
             "auto_wrong": sum(1 for x in s if x.row is not None and x.row["decision"] == "auto" and not x.all_correct),
         }

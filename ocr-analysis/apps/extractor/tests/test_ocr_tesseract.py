@@ -20,7 +20,7 @@ from helpers import (
 )
 
 from contract_extractor.common.config import ExtractorSettings, Settings
-from contract_extractor.extractor_method.llm.base import ExtractionResult, ImageAnswer, ImageTask
+from contract_extractor.extractor_method.llm.base import ExtractionResult, ExtractorError, ImageAnswer, ImageTask
 from contract_extractor.common.models import Decision, PageKind, RegexPeriod, SignatureStatus
 from contract_extractor.document.pdf.render import PageRenderer
 from contract_extractor.pipeline import (
@@ -133,14 +133,19 @@ def test_signed_scan_is_detected_from_pixels(tmp_path, ocr_runner):
 
 
 class _CropReader:
-    """An extractor that answers the text call with a good reading and every signature crop with `answer`."""
+    """An extractor that answers the text call with a good reading and every signature crop with `answer`. It cannot
+    read the identity page image, which the website's flow asks for first (its only flow since 2026-12-10), so the
+    pipeline falls back to the masked text, as it does when that call fails."""
 
     name = "fake-llm"
 
     def __init__(self, answer: ImageAnswer) -> None:
         self.answer, self.crops = answer, []
 
-    def extract(self, masked_text: str) -> ExtractionResult:
+    def read_page(self, jpegs, context=None):
+        raise ExtractorError("image_unsupported")
+
+    def extract(self, masked_text: str, context=None) -> ExtractionResult:
         return llm_answer()
 
     def read_image(self, task: ImageTask, png: bytes) -> ImageAnswer:
@@ -148,22 +153,18 @@ class _CropReader:
         return self.answer
 
 
-@pytest.mark.parametrize(
-    "answer, status, reason",
-    [
-        (ImageAnswer(status="signed", confidence=0.95), SignatureStatus.SIGNED, None),  # the two readers agree
-        (ImageAnswer(status="unsigned", confidence=0.7), SignatureStatus.UNCERTAIN, REASON_SIGNATURE_LLM_SEES_NONE),
-    ],
-)
-def test_a_scan_read_signed_is_shown_to_the_extractor_too(tmp_path, ocr_runner, answer, status, reason):
+def test_a_scan_read_clearly_signed_sends_no_signature_crop(tmp_path, ocr_runner):
+    # Only an unsure local reading goes to the extractor (owner 2026-12-09); until then every scan's crop went, and this
+    # answer would have made the signature uncertain.
     native = signed_contract_pdf(tmp_path / "native.pdf", "company_vector", "vector")
     scan = scan_pdf_from(native, tmp_path / "Budi Santoso - 1 Januari 2026 - 31 Desember 2026.pdf", skew_deg=1.5)
-    reader = _CropReader(answer)
+    reader = _CropReader(ImageAnswer(status="unsigned", confidence=0.95))
     result = process_file(scan, Settings(extractor=ExtractorSettings(enabled=True, assist=True)), ocr_runner, reader)
 
-    assert ImageTask.SIGNATURE in reader.crops and result.log.tanda_tangan.sumber == "pixels"
-    assert result.status_ttd is status
-    assert (reason in result.log.alasan) if reason else not any("signature_llm" in r for r in result.log.alasan)
+    assert ImageTask.SIGNATURE not in reader.crops
+    assert (result.status_ttd, result.log.tanda_tangan.sumber) == (SignatureStatus.SIGNED, "pixels")
+    assert REASON_SIGNATURE_LLM_SEES_NONE not in result.log.alasan
+    assert not any(r.startswith("signature_llm") for r in result.log.alasan)
 
 
 def ruled_identity_scan(folder, dpi: int = 200, closing_page: bool = False):

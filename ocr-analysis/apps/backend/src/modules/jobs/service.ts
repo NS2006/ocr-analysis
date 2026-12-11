@@ -10,7 +10,6 @@ import type {
   ReadMark,
   RunRef,
   RunUser,
-  StartMode,
 } from '@contract-ocr/shared-types';
 import { type ExtractorClient, ExtractorFailure } from '../workers/protocol.ts';
 import type { ResultArchive, RunArchive } from './archive.ts';
@@ -38,8 +37,7 @@ export class JobError extends Error {
       | 'not_retryable'
       | 'job_not_finished'
       | 'nothing_to_read' // a run of the unread PDFs only, when every PDF of the selection has been read
-      | 'claude_unavailable'
-      | 'mode_retired', // a run of the old no-OCR trial: that mode cannot read any more
+      | 'mode_retired', // a run of a mode that cannot read any more (the OCR mode, the old no-OCR trial)
     readonly jobId?: string,
   ) {
     super(code);
@@ -60,11 +58,10 @@ function jobFile(path: string): JobFile {
   return { path, folder: at < 0 ? '' : path.slice(0, at), name: path.slice(at + 1), state: 'waiting' };
 }
 
-/** What the user ticked: folders (with their subfolders) and single PDFs, as root-relative paths, and how to read them. */
+/** What the user ticked: folders (with their subfolders) and single PDFs, as root-relative paths. */
 export interface Selection {
   folders: string[];
   files: string[];
-  mode?: StartMode; // 'ocr' when left out
   unreadOnly?: boolean; // only the PDFs no run has read yet (the folder page's download reads those first)
 }
 
@@ -115,11 +112,9 @@ export class JobService {
   ) {}
 
   /** Queues a run for `user`, the signed-in user who asked for it (its OCRHeader row names them). */
-  async start({ folders, files, mode = 'ocr', unreadOnly = false }: Selection, user: RunUser | null = null): Promise<Job> {
+  async start({ folders, files, unreadOnly = false }: Selection, user: RunUser | null = null): Promise<Job> {
     this.ensureFree(user);
     this.client();
-    // Claude reading the identity page is what this mode is for; without Claude it would be the OCR mode.
-    if (mode === 'claude_page' && this.extractor.claude() !== true) throw new JobError('claude_unavailable');
     const chosen = await this.resolve({ folders, files });
     let paths = chosen.paths;
     if (unreadOnly) {
@@ -133,7 +128,7 @@ export class JobService {
       id: crypto.randomUUID(),
       folders: chosen.folders,
       claude: this.extractor.claude() === true,
-      mode,
+      mode: 'claude_page', // the one way a run reads (owner 2026-12-10); without Claude the workers read locally
       status: 'queued',
       startedAt: new Date().toISOString(),
       finishedAt: null,
@@ -218,7 +213,7 @@ export class JobService {
       return saved?.file ?? jobFile(path);
     });
     const now = new Date().toISOString();
-    const job: Job = { id: 'latest', folders, claude: false, mode: 'ocr', status: 'done', startedAt: now, finishedAt: now, files, startedBy: null };
+    const job: Job = { id: 'latest', folders, claude: false, mode: 'claude_page', status: 'done', startedAt: now, finishedAt: now, files, startedBy: null };
     return { job, niks, unread: files.filter((file) => file.state !== 'done').length };
   }
 
@@ -310,8 +305,8 @@ export class JobService {
 
   private rerun(job: JobRecord, files: JobFile[]): Job {
     this.client();
-    if (job.mode === 'full_page') throw new JobError('mode_retired'); // the worker no longer reads whole pages
-    if (job.mode === 'claude_page' && this.extractor.claude() !== true) throw new JobError('claude_unavailable');
+    // a run of a mode that can no longer read (the OCR mode, the no-OCR trial) is not read again; start a new run
+    if (job.mode !== 'claude_page') throw new JobError('mode_retired');
     for (const file of files) {
       file.state = 'waiting';
       delete file.error;
@@ -333,10 +328,11 @@ export class JobService {
     this.pump();
   }
 
-  /** Each of `files` takes the result of a run ahead of `job` that has the same PDF (and reads the same way), or waits
-   *  for that run to read it; a PDF no run ahead has, or only had fail, is read by `job` itself. */
+  /** Each of `files` takes the result of a run ahead of `job` that has the same PDF (and reads the same way: the same
+   *  mode, and Claude on or off in both), or waits for that run to read it; a PDF no run ahead has, or only had fail,
+   *  is read by `job` itself. */
   private share(job: JobRecord, files: JobFile[]): void {
-    const ahead = this.ahead(job).filter((other) => other.mode === job.mode);
+    const ahead = this.ahead(job).filter((other) => other.mode === job.mode && other.claude === job.claude);
     for (const file of files) {
       for (const other of ahead) {
         const theirs = other.byPath.get(file.path);
@@ -451,9 +447,7 @@ export class JobService {
     try {
       const data = await this.source.readPdf(file.path, this.maxFileBytes);
       const vendor = vendorOf(file.path) || null;
-      // a run of the old no-OCR trial is never queued again (`rerun`), so only the current modes reach a worker
-      const mode = job.mode === 'full_page' ? 'claude_page' : job.mode;
-      const reply = await this.client().extract(file.name, data, vendor, mode);
+      const reply = await this.client().extract(file.name, data, vendor);
       if (reply.ok) {
         const nik = fullNik(reply.result);
         if (nik) job.niks.set(file.path, nik);

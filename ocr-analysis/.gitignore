@@ -45,4 +45,7 @@ apps/extractor/config*.yaml
 !apps/extractor/config.example.yaml
 
 # RapidOCR model files for the second reader (30 MB, checked by SHA-256 on start); see AGENTS.md
-apps/extractor/models/
+apps/extractor/models/*
+# The signature CNN the website runs by default (582 KB, trained on synthetic crops only) is kept in git
+!apps/extractor/models/signature-cnn.onnx
+!apps/extractor/models/signature-cnn.json

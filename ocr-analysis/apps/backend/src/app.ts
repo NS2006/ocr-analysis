@@ -82,7 +82,6 @@ const JOB_STATUS: Record<JobError['code'], number> = {
   not_retryable: 409,
   job_not_finished: 409,
   nothing_to_read: 409,
-  claude_unavailable: 503,
   mode_retired: 409,
 };
 
@@ -309,7 +308,7 @@ export function createApp({
     .post(
       '/api/jobs',
       async ({ body, request, set }) => {
-        const selection = { folders: body.folders ?? [], files: body.files ?? [], mode: body.mode ?? 'ocr', unreadOnly: body.unreadOnly ?? false };
+        const selection = { folders: body.folders ?? [], files: body.files ?? [], unreadOnly: body.unreadOnly ?? false };
         if (selection.folders.length + selection.files.length === 0) return fail(400, { error: 'bad_request' });
         const row = signedIn.get(request);
         if (!row) return fail(401, { error: 'unauthenticated' });
@@ -323,7 +322,6 @@ export function createApp({
         body: t.Object({
           folders: t.Optional(t.Array(PATH, { maxItems: MAX_SELECTED_FOLDERS })),
           files: t.Optional(t.Array(PATH, { maxItems: MAX_SELECTED_FILES })),
-          mode: t.Optional(t.Union([t.Literal('ocr'), t.Literal('claude_page')])), // the old 'full_page' trial cannot start
           unreadOnly: t.Optional(t.Boolean()),
         }),
       },

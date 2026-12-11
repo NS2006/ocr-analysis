@@ -386,7 +386,9 @@ class FakeExtractor:
         self.payloads: list[str] = []
         self.crops: list[tuple[ImageTask, bytes]] = []
 
-    def extract(self, masked_text: str) -> ExtractionResult:
+    def extract(self, masked_text: str, context=None) -> ExtractionResult:
+        # the website's flow sends a native identity page's masked text with the file's context (since 2026-12-10 its
+        # only flow); the CLI's text mode sends none
         self.payloads.append(masked_text)
         if self.error:
             raise self.error
@@ -411,8 +413,10 @@ def test_extractor_answer_is_verified_and_fills_the_result(tmp_path):
         date(2026, 12, 31),
         12,
     )
-    assert result.confidence == {"nama": 0.95, "periode": 0.95, "ttd": 0.8, "nik": 1.0}
+    assert result.confidence == {"nama": 0.95, "periode": 0.95, "ttd": 0.8, "ttd_vendor": 0.7, "nik": 1.0}
     assert result.status_ttd is SignatureStatus.UNSIGNED  # no signature drawn on this contract
+    # The CLI's text call names no vendor signer, so the vendor's heading anchors its column: never clear that way.
+    assert (result.status_ttd_vendor, result.log.tanda_tangan_vendor.jangkar) == (SignatureStatus.UNSIGNED, "sebutan")
     # The NIK is read locally from the text layer and agrees with the printed birth date and gender.
     assert result.nik == EMPLOYEE_NIK
     assert result.log.nik == NikLog(status=NikStatus.FOUND, tanggal_lahir=NikCheck.MATCH, jenis_kelamin=NikCheck.MATCH)
@@ -926,11 +930,14 @@ def _signature_crop(status, answer):
     [
         (SignatureStatus.UNCERTAIN, "signed", 0.95, SignatureStatus.SIGNED),
         (SignatureStatus.UNCERTAIN, "signed", 0.85, SignatureStatus.SIGNED),
-        (SignatureStatus.UNCERTAIN, "signed", 0.75, None),  # not sure enough to call it signed
+        (SignatureStatus.UNCERTAIN, "signed", 0.8, None),  # not sure enough: a meterai-only crop came at 0.80 (12-08)
+        (SignatureStatus.UNCERTAIN, "signed", 0.75, None),
         (SignatureStatus.UNCERTAIN, "unsigned", 0.85, SignatureStatus.UNSIGNED),
         (SignatureStatus.UNCERTAIN, "unsigned", 0.8, None),  # the one wrong "unsigned" answer came at 0.80
         (SignatureStatus.UNCERTAIN, "unclear", 0.99, None),
         (SignatureStatus.UNSIGNED, "signed", 0.95, SignatureStatus.UNCERTAIN),  # the two readers disagree
+        (SignatureStatus.UNSIGNED, "signed", 0.8, SignatureStatus.UNCERTAIN),  # a disagreement needs less than a decision
+        (SignatureStatus.UNSIGNED, "signed", 0.75, None),
         (SignatureStatus.UNSIGNED, "unsigned", 0.95, None),
         # a scan or photo read signed: any "unsigned" sends it to a person, since a wrong "signed" lets it through
         (SignatureStatus.SIGNED, "unsigned", 0.95, SignatureStatus.UNCERTAIN),
@@ -953,6 +960,34 @@ def test_the_extractor_decides_an_unsure_signature_only_when_sure(local, status,
 def test_a_failed_signature_crop_keeps_the_local_status():
     got, result, _ = _signature_crop(SignatureStatus.UNCERTAIN, ExtractorError("refusal", USED))
     assert got is None and "extractor_error:refusal" in result.log.alasan and result.log.token_llm == USED
+
+
+@pytest.mark.parametrize("side", [pipeline._EMPLOYEE, pipeline._VENDOR])
+@pytest.mark.parametrize(
+    "native, local, clear, sent",
+    [
+        # a scan or photo: only an unsure reading goes (owner 2026-12-09; until then every one did)
+        (False, SignatureStatus.SIGNED, True, False),
+        (False, SignatureStatus.UNSIGNED, True, False),
+        (False, SignatureStatus.SIGNED, False, True),  # not clear
+        (False, SignatureStatus.UNSIGNED, False, True),
+        (False, SignatureStatus.UNCERTAIN, False, True),
+        # a text-layer page: undecided, or unsigned, since an e-signature can look like no ink
+        (True, SignatureStatus.SIGNED, True, False),
+        (True, SignatureStatus.SIGNED, False, False),
+        (True, SignatureStatus.UNSIGNED, True, True),
+        (True, SignatureStatus.UNCERTAIN, False, True),
+    ],
+)
+def test_a_signature_crop_goes_only_when_the_local_reading_is_unsure(side, native, local, clear, sent):
+    from contract_extractor.signature.signature import SignatureResult
+
+    found = SignatureResult(local, "pixels", "nama", clear, 0.5, roi=(0.5, 0.6, 0.8, 0.7))
+    page = np.full((3508, 2480), 255, np.uint8)
+    images = pipeline._SignatureImages(native, page, page, [], None)
+    extractor = FakeExtractor(images={side.task: ImageAnswer(status="unclear", confidence=0.5)})
+    pipeline._judge_side(FileResult(file=FILE), found, images, 5, extractor, side)
+    assert [task for task, _ in extractor.crops] == ([side.task] if sent else [])
 
 
 @pytest.mark.parametrize(
@@ -984,14 +1019,32 @@ def test_an_unsigned_text_layer_contract_is_shown_to_the_extractor(tmp_path):
     path = signed_contract_pdf(tmp_path / FILE)
     settings = Settings(extractor=ExtractorSettings(enabled=True, assist=True))
     signed = ImageAnswer(status="signed", confidence=0.97)
-    extractor = FakeExtractor(images={ImageTask.SIGNATURE: signed})
+    extractor = FakeExtractor(images={ImageTask.SIGNATURE: signed, ImageTask.VENDOR_SIGNATURE: signed})
     result = process_file(path, settings, extractor=extractor)
     assert result.status_ttd is SignatureStatus.UNCERTAIN and "signature_llm_differs" in result.log.alasan
-    assert [task for task, _ in extractor.crops] == [ImageTask.SIGNATURE]  # its NIK is read from the text layer
-    assert result.log.panggilan_llm == ["teks", "ttd"]
+    # the vendor's empty column the same way, with its own reasons
+    assert result.status_ttd_vendor is SignatureStatus.UNCERTAIN and "vendor_signature_llm_differs" in result.log.alasan
+    # its NIK is read from the text layer
+    assert [task for task, _ in extractor.crops] == [ImageTask.SIGNATURE, ImageTask.VENDOR_SIGNATURE]
+    assert result.log.panggilan_llm == ["teks", "ttd", "ttd_vendor"]
 
     plain = process_file(path, Settings(extractor=ExtractorSettings(enabled=True)), extractor=FakeExtractor())
     assert plain.status_ttd is SignatureStatus.UNSIGNED and plain.log.panggilan_llm == ["teks"]  # CLI mode: text only
+
+
+def test_an_unsure_nik_stays_with_the_local_reading_and_no_crop_of_it_is_sent(tmp_path, monkeypatch):
+    """Owner 2026-12-11: the NIK is read locally only; until then an unreadable one went to the extractor as a crop."""
+    import helpers
+
+    lines = ["NIK : 3171012345670001" if line.startswith("NIK") else line for line in helpers.IDENTITY_LINES]
+    monkeypatch.setattr(helpers, "IDENTITY_LINES", lines)  # digits 7 to 12 are no birth date: not a valid NIK
+    path = signed_contract_pdf(tmp_path / FILE)
+    signed = ImageAnswer(status="signed", confidence=0.97)
+    extractor = FakeExtractor(images={ImageTask.SIGNATURE: signed, ImageTask.VENDOR_SIGNATURE: signed})
+    result = process_file(path, Settings(extractor=ExtractorSettings(enabled=True, assist=True)), extractor=extractor)
+    assert result.nik is None and pipeline.REASON_NIK_INVALID in result.log.alasan
+    assert "nik" not in result.log.panggilan_llm
+    assert [task for task, _ in extractor.crops] == [ImageTask.SIGNATURE, ImageTask.VENDOR_SIGNATURE]
 
 
 # --- an identity page read again with its table borders erased ---------------------------------------------------------

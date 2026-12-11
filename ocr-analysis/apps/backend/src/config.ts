@@ -12,8 +12,8 @@ export type SourceConfig = { kind: 'local'; root: string } | { kind: 'sharepoint
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ClaudeEffort = (typeof CLAUDE_EFFORTS)[number];
 
-/** Claude helping the patterns: the workers start with `--claude`, so Claude reads the position, the name and period
- *  the patterns cannot confirm, and a crop of the NIK line or the signature area when the local reading is unsure.
+/** Claude helping the patterns: the workers start with `--claude`, so Claude reads the identity page (NIK blacked out)
+ *  and a crop of the signature area when the local reading is unsure. The NIK is read locally only (2026-12-11).
  *  Like the folder source, the credential decides: an API key when ANTHROPIC_API_KEY is set (production), otherwise
  *  the Claude Code login of the person running the backend (local testing only). */
 export interface ClaudeConfig {
@@ -154,12 +154,26 @@ function secondReader(env: Record<string, string | undefined>): string[] {
   throw new ConfigError('SECOND_READER must be true or false');
 }
 
+/** SIGNATURE_MODEL runs the signature CNN (trained on synthetic crops only) on each signing space, on this machine:
+ *  `shadow` only records its reading in the run's log, `assist` also lets it settle a signature the local check is
+ *  unsure of before any crop goes to Claude, and `first` lets it decide every signing space it is sure of (what stays
+ *  unsure goes to Claude; the local ink check's verdict plays no part). Empty means `first`, the website's default since
+ *  2026-12-11 (owner); `off` reads signatures with the local ink check instead. The extractor CLI keeps its own config's
+ *  `signature_model.mode` (off by default). The model file is SIGNATURE_MODEL_PATH or apps/extractor/models/signature-cnn.onnx
+ *  (kept in git); without it the workers refuse to start. */
+function signatureModel(env: Record<string, string | undefined>): string[] {
+  const raw = (env.SIGNATURE_MODEL ?? '').trim().toLowerCase();
+  if (raw === '') return ['--signature-model', 'first'];
+  if (raw === 'off' || raw === 'shadow' || raw === 'assist' || raw === 'first') return ['--signature-model', raw];
+  throw new ConfigError('SIGNATURE_MODEL must be off, shadow, assist or first');
+}
+
 const DEFAULT_CLAUDE_MODEL = 'claude-haiku-5-5';
 const DEFAULT_CLAUDE_EFFORT: ClaudeEffort = 'max';
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9@._-]{0,99}$/; // the extractor's own rule
 const API_KEY = /^sk-ant-[A-Za-z0-9_-]{10,}$/;
 // On top of the file's own time: the text call may take up to the extractor's 120 s, tried up to three times, and
-// each of the two crops (NIK line, signature area) up to 120 s more.
+// each of the two signature crops (employee, vendor) up to 120 s more.
 const CLAUDE_CALL_BUDGET_MS = 5 * 120_000;
 
 function claudeConfig(env: Record<string, string | undefined>, fileTimeoutMs: number): ClaudeConfig | null {
@@ -231,6 +245,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ...allowAuto(env),
     ...ocrPrimary(env),
     ...secondReader(env),
+    ...signatureModel(env),
   ];
   const workbookCmd = [python, '-m', 'contract_extractor', 'xlsx'];
   const port = int(env, 'PORT', 3000, 1, 65535);

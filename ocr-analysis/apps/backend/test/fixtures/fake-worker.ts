@@ -92,11 +92,12 @@ for (;;) {
         nik: hasNik
           ? { status: 'ditemukan', tanggal_lahir: 'cocok', jenis_kelamin: 'tidak_ada' }
           : { status: 'tidak_ditemukan', tanggal_lahir: 'tidak_ada', jenis_kelamin: 'tidak_ada' },
-        // the header's read mode comes back as a reason; Claude reading the page adds its own, as the real worker does
+        // Claude reading the page adds its own reason, as the real worker does; a read mode in the header (none is sent
+        // since the OCR mode was removed, 2026-12-10) would come back as a reason, so tests can see none arrives
         alasan: [
-          ...(mode === 'claude_page' ? ['read_identity_image'] : ['extractor_disabled']),
+          ...(process.env.FAKE_CLAUDE === '1' ? ['read_identity_image'] : ['extractor_disabled']),
           ...(hasNik ? [] : ['nik_not_found']),
-          `mode:${mode}`,
+          ...(mode === undefined ? [] : [`mode:${mode}`]),
         ],
         validasi_vendor: vendor ? 'cocok' : null, // tells tests the header carried the vendor folder
       },

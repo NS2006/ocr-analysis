@@ -125,14 +125,15 @@ describe('folder source settings', () => {
   });
 
   const RAPID_FIRST = ['--primary', 'rapidocr']; // OCR_PRIMARY left empty
+  const CNN_FIRST = ['--signature-model', 'first']; // SIGNATURE_MODEL left empty
 
   test('OCR_PRIMARY picks the engine that reads first, RapidOCR unless set, and only rapidocr or tesseract is accepted', () => {
     const flags = (value?: string) =>
       loadConfig({ ...LOCAL, CLAUDE_MODE: 'off', ...(value === undefined ? {} : { OCR_PRIMARY: value }) }).extractorCmd.slice(4);
-    expect(flags()).toEqual(RAPID_FIRST);
-    expect(flags('')).toEqual(RAPID_FIRST);
-    expect(flags(' RapidOCR ')).toEqual(RAPID_FIRST);
-    expect(flags('tesseract')).toEqual(['--primary', 'tesseract']);
+    expect(flags()).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('')).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags(' RapidOCR ')).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('tesseract')).toEqual(['--primary', 'tesseract', ...CNN_FIRST]);
     expect(error({ ...LOCAL, OCR_PRIMARY: 'paddle' })).toContain('OCR_PRIMARY');
     expect(error({ ...LOCAL, OCR_PRIMARY: 'rapidocr --claude' })).toContain('OCR_PRIMARY');
   });
@@ -140,20 +141,33 @@ describe('folder source settings', () => {
   test('SECOND_READER reaches the extractor workers as a flag, and only true or false is accepted', () => {
     const flags = (value?: string) =>
       loadConfig({ ...LOCAL, CLAUDE_MODE: 'off', ...(value === undefined ? {} : { SECOND_READER: value }) }).extractorCmd.slice(4);
-    expect(flags()).toEqual(RAPID_FIRST);
-    expect(flags('')).toEqual(RAPID_FIRST);
-    expect(flags('true')).toEqual([...RAPID_FIRST, '--second-reader']);
-    expect(flags(' FALSE ')).toEqual([...RAPID_FIRST, '--no-second-reader']);
+    expect(flags()).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('')).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('true')).toEqual([...RAPID_FIRST, '--second-reader', ...CNN_FIRST]);
+    expect(flags(' FALSE ')).toEqual([...RAPID_FIRST, '--no-second-reader', ...CNN_FIRST]);
     expect(error({ ...LOCAL, SECOND_READER: 'on' })).toContain('SECOND_READER');
+  });
+
+  test('SIGNATURE_MODEL reaches the extractor workers as a flag, first unless set, and only off, shadow, assist or first is accepted', () => {
+    const flags = (value?: string) =>
+      loadConfig({ ...LOCAL, CLAUDE_MODE: 'off', ...(value === undefined ? {} : { SIGNATURE_MODEL: value }) }).extractorCmd.slice(4);
+    expect(flags()).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('')).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('shadow')).toEqual([...RAPID_FIRST, '--signature-model', 'shadow']);
+    expect(flags(' ASSIST ')).toEqual([...RAPID_FIRST, '--signature-model', 'assist']);
+    expect(flags('off')).toEqual([...RAPID_FIRST, '--signature-model', 'off']);
+    expect(flags('first')).toEqual([...RAPID_FIRST, '--signature-model', 'first']);
+    expect(error({ ...LOCAL, SIGNATURE_MODEL: 'on' })).toContain('SIGNATURE_MODEL');
+    expect(error({ ...LOCAL, SIGNATURE_MODEL: 'assist --claude' })).toContain('SIGNATURE_MODEL');
   });
 
   test('ALLOW_AUTO reaches the extractor workers as a flag, and only true or false is accepted', () => {
     const flags = (value?: string) =>
       loadConfig({ ...LOCAL, CLAUDE_MODE: 'off', ...(value === undefined ? {} : { ALLOW_AUTO: value }) }).extractorCmd.slice(4);
-    expect(flags()).toEqual(RAPID_FIRST);
-    expect(flags('')).toEqual(RAPID_FIRST);
-    expect(flags('true')).toEqual(['--allow-auto', ...RAPID_FIRST]);
-    expect(flags('FALSE')).toEqual(['--no-allow-auto', ...RAPID_FIRST]);
+    expect(flags()).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('')).toEqual([...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('true')).toEqual(['--allow-auto', ...RAPID_FIRST, ...CNN_FIRST]);
+    expect(flags('FALSE')).toEqual(['--no-allow-auto', ...RAPID_FIRST, ...CNN_FIRST]);
     expect(error({ ...LOCAL, ALLOW_AUTO: 'yes' })).toContain('ALLOW_AUTO');
   });
 

@@ -75,10 +75,18 @@ function vendor(row: RowFacts): FieldValue {
     if (company) return doubt(named, note('vendor.claude_reads', { company }));
     return doubt(named, note('vendor.not_found'));
   }
-  // The folder often abbreviates the company; Claude's full name as printed is shown instead (owner 2026-12-07).
+  // The folder often abbreviates the company; Claude's full name as printed is shown instead (owner 2026-12-07). A
+  // folder that already holds the whole name keeps its own spelling: contracts often print the name in capitals.
+  if (company && sameLetters(company, named)) return sure(named, note('vendor.claude_same'));
   if (company) return sure(company, note('vendor.folder_matches', { folder: named }));
   return sure(named, note('vendor.printed'));
 }
+
+/** The same words whatever the capitals, spaces and punctuation: `PT. PRIMA SOLUSI` and `PT Prima Solusi`. */
+const sameLetters = (a: string, b: string) => {
+  const letters = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  return letters(a) === letters(b);
+};
 
 /** ENTITAS is the client or work location the employee is placed at. The filename's ENTITAS decides which one, and
  *  with the file name sent to Claude the document's version of it is shown (owner 2026-12-07). With no ENTITAS in the
@@ -92,14 +100,15 @@ function entity(row: RowFacts): FieldValue {
   return sure(named, note('entity.filename'));
 }
 
-/** Claude's reading checks the filename's name against the employee party of the document. The document's name is
- *  always the value (owner 2026-12-07): the filename often shortens it. A spelling difference stays yellow with the
- *  filename's name in the note, since OCR can misspell a scanned name that Claude then copies faithfully. */
+/** Claude's reading checks the filename's name against the employee party of the document. When they match, the
+ *  document's name is the value (owner 2026-12-07): the filename often shortens it. When they differ, the filename's
+ *  spelling is the value, yellow with Claude's reading in the note: on the 973-scan benchmark of 2026-12-07 the
+ *  differences were Claude misreading a letter of a scanned page ("Survatmi" for "Suryatmi"), not the filename. */
 function nameFromClaude(row: RowFacts, read: string): FieldValue {
   const named = row.filenameStandard ? row.nameFromFilename : null;
   if (!named) return doubt(read, note('name.claude_no_format'));
   if (row.nameMatch === 'different' || row.nameMatch === 'similar') {
-    return doubt(read, note('name.filename_says', { name: named }));
+    return doubt(named, note('name.claude_reads', { name: read }));
   }
   if (unsure(row.readConfidence.name)) return doubt(read, note('name.claude_unsure'));
   return sure(read, note('name.claude_same'));
@@ -228,10 +237,59 @@ function signature(row: RowFacts): FieldValue {
     if (row.reasons.includes('signature_llm_agrees')) {
       return sure(value, note(signed ? 'signature.claude_agrees_signed' : 'signature.claude_agrees_unsigned'));
     }
+    if (row.reasons.includes('signature_from_cnn')) {
+      return sure(value, note(signed ? 'signature.cnn_signed' : 'signature.cnn_unsigned'));
+    }
+    if (row.reasons.includes('signature_cnn_agrees')) {
+      return sure(value, note(signed ? 'signature.cnn_agrees_signed' : 'signature.cnn_agrees_unsigned'));
+    }
+    if (row.reasons.includes('signature_by_cnn')) {
+      return sure(value, note(signed ? 'signature.cnn_by_signed' : 'signature.cnn_by_unsigned'));
+    }
     if (row.reasons.includes('signature_not_clear')) return doubt(value, note('signature.unclear', at));
     return sure(value, note(signed ? 'signature.signed' : 'signature.unsigned'));
   }
   if (!page) return doubt(null, note('signature.page_missing'));
+  if (row.reasons.includes('signature_cnn_unsure')) return doubt(null, note('signature.cnn_unsure', at));
+  return doubt(null, note('signature.uncertain', at));
+}
+
+/** SIGN VENDOR (owner 2026-12-08): the vendor signer's signature, read as the employee's is, with the same notes on
+ *  how it was decided; its reasons carry the `vendor_` prefix. It is on the signature page, or on an earlier one when
+ *  the signature page holds no vendor block. A row read before has none. */
+function vendorSignature(row: RowFacts): FieldValue {
+  if (row.vendorSignature === undefined) return sure(null, note('vendor_signature.not_read'));
+  const page = row.detail.vendorSignaturePage ?? row.detail.signaturePage;
+  const at = { page: page || null };
+  const has = (reason: string) => row.reasons.includes(`vendor_${reason}`);
+  if (has('signature_llm_differs')) return doubt(null, note('vendor_signature.claude_sees_signature', at));
+  if (has('signature_llm_sees_none')) return doubt(null, note('vendor_signature.claude_sees_none', at));
+  if (row.vendorSignature === 'signed' || row.vendorSignature === 'unsigned') {
+    const signed = row.vendorSignature === 'signed';
+    const value = signed ? 'YES' : 'NO';
+    // a guessed signature page is the employee's; an earlier page found by its vendor block was not guessed
+    const guessed = row.reasons.includes('signature_page_guessed') && page === row.detail.signaturePage;
+    if (guessed) return doubt(value, note('signature.page_guessed', at));
+    if (has('signature_from_llm')) {
+      return sure(value, note(signed ? 'vendor_signature.claude_signed' : 'vendor_signature.claude_unsigned'));
+    }
+    if (has('signature_llm_agrees')) {
+      return sure(value, note(signed ? 'vendor_signature.claude_agrees_signed' : 'vendor_signature.claude_agrees_unsigned'));
+    }
+    if (has('signature_from_cnn')) {
+      return sure(value, note(signed ? 'vendor_signature.cnn_signed' : 'vendor_signature.cnn_unsigned'));
+    }
+    if (has('signature_cnn_agrees')) {
+      return sure(value, note(signed ? 'vendor_signature.cnn_agrees_signed' : 'vendor_signature.cnn_agrees_unsigned'));
+    }
+    if (has('signature_by_cnn')) {
+      return sure(value, note(signed ? 'vendor_signature.cnn_by_signed' : 'vendor_signature.cnn_by_unsigned'));
+    }
+    if (has('signature_not_clear')) return doubt(value, note('signature.unclear', at));
+    return sure(value, note(signed ? 'vendor_signature.signed' : 'vendor_signature.unsigned'));
+  }
+  if (!page) return doubt(null, note('signature.page_missing'));
+  if (has('signature_cnn_unsure')) return doubt(null, note('vendor_signature.cnn_unsure', at));
   return doubt(null, note('signature.uncertain', at));
 }
 
@@ -245,6 +303,7 @@ export function fieldsOf(row: RowFacts): ContractFields {
     position: position(row),
     ...period(row),
     signature: signature(row),
+    vendorSignature: vendorSignature(row),
   };
 }
 
@@ -282,8 +341,12 @@ export function keyedFields(row: RowFacts & { fields: SavedFields }): ContractFi
       basis: keyed(saved.basis, () => current()?.[key].basis),
     };
   }
+  fields.vendorSignature ??= NOT_READ; // saved before the vendor's signature was read (2026-12-08)
   return fields;
 }
+
+/** The vendor's signature of a row saved before it was read. */
+export const NOT_READ: FieldValue = { value: null, check: null, basis: note('vendor_signature.not_read') };
 
 /** Notes saved as text alone, in the rows saved before the whole reading was kept (2026-11-05). */
 export const legacyNote = (text: string | null | undefined): Note | null => (text ? legacy(text) : null);

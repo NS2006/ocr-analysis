@@ -40,12 +40,10 @@ afterEach(async () => {
 });
 
 describe('WorkerPool', () => {
-  test('sends the read mode in the header, the OCR mode unless told otherwise', async () => {
+  test('sends no read mode in the header: the worker reads the one way (the OCR mode was removed, 2026-12-10)', async () => {
     const p = pool({ size: 1 });
-    const mode = (reply: Awaited<ReturnType<WorkerPool['extract']>>) =>
-      reply.ok ? reply.result.log.alasan.find((r) => r.startsWith('mode:')) : 'failed';
-    expect(mode(await p.extract('a.pdf', PDF))).toBe('mode:ocr');
-    expect(mode(await p.extract('b.pdf', PDF, null, 'claude_page'))).toBe('mode:claude_page');
+    const reply = await p.extract('a.pdf', PDF);
+    expect(reply.ok && reply.result.log.alasan.some((r) => r.startsWith('mode:'))).toBe(false);
   });
 
   test('sends the vendor folder in the header only when there is one', async () => {

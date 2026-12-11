@@ -25,6 +25,7 @@ COLUMNS = [
     "tanggal_selesai",
     "durasi_bulan",
     "status_ttd",
+    "status_ttd_vendor",
     "keputusan",
     "flags",
     "confidence_nama",
@@ -32,6 +33,7 @@ COLUMNS = [
     "confidence_nik",
     "confidence_posisi",
     "confidence_ttd",
+    "confidence_ttd_vendor",
     "alasan",
     "catatan_vendor",
 ]
@@ -58,6 +60,7 @@ def _row(result: FileResult, full_nik: bool) -> dict[str, object]:
         "tanggal_selesai": result.tanggal_selesai.isoformat() if result.tanggal_selesai else None,
         "durasi_bulan": result.durasi_bulan,
         "status_ttd": result.status_ttd.value if result.status_ttd else None,
+        "status_ttd_vendor": result.status_ttd_vendor.value if result.status_ttd_vendor else None,
         "keputusan": result.keputusan.value,
         "flags": ";".join(result.flags),
         "confidence_nama": result.confidence.get("nama"),
@@ -65,6 +68,7 @@ def _row(result: FileResult, full_nik: bool) -> dict[str, object]:
         "confidence_nik": result.confidence.get("nik"),
         "confidence_posisi": result.confidence.get("posisi"),
         "confidence_ttd": result.confidence.get("ttd"),
+        "confidence_ttd_vendor": result.confidence.get("ttd_vendor"),
         "alasan": ";".join(result.log.alasan),
         "catatan_vendor": result.catatan_vendor,
     }

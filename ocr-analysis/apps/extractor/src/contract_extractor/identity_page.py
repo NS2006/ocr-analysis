@@ -5,7 +5,7 @@ Local OCR has already read the page, so it knows where the NIK is printed (`nik_
 run of digit words holding a long run of digits (another NIK, a KK or NPWP number), is painted black on the page
 image before it is encoded. Only the identity page goes, never the signature page: the NIK and the signature stay
 with the local reading. A page set whose NIK cannot be located is never sent; the pipeline then reads the masked text
-as in the OCR mode. Nothing here sends anything: it only builds the images.
+instead, for what the patterns leave unsure. Nothing here sends anything: it only builds the images.
 """
 
 from __future__ import annotations

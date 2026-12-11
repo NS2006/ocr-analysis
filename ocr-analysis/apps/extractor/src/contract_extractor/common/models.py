@@ -7,7 +7,7 @@ from datetime import date
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 @dataclass(frozen=True)
@@ -78,9 +78,6 @@ class NikLog(BaseModel):
     # The digits after the label ran past 16 (an extra digit read by OCR) and one 16-digit window was picked. The
     # birth date and gender checks cover digits 7 to 12 only, so a wrong pick can still pass both.
     deret_panjang: bool = False
-    # What the extractor read from a crop of the NIK line, when one was sent: the same NIK as the local reading
-    # ("sama"), used in its place ("dipakai"), a different one that was not used ("beda"), or none ("tidak_terbaca").
-    llm: Literal["sama", "dipakai", "beda", "tidak_terbaca"] | None = None
     # What the second local OCR (RapidOCR) read from the same page, when the reading above was unsure: the same NIK
     # ("sama"), other digits ("beda"), or none ("tidak_terbaca"). It never replaces the reading; it only confirms it.
     pembaca_kedua: Literal["sama", "beda", "tidak_terbaca"] | None = None
@@ -146,6 +143,11 @@ class SignatureLog(BaseModel):
     # What the extractor saw in a crop around the ROI, when one was sent (signed | unsigned | unclear), and how sure.
     llm: Literal["signed", "unsigned", "unclear"] | None = None
     llm_conf: float | None = None
+    # The signature CNN's chance the crop is signed, when it ran (settings.signature_model), and whether it saw colour.
+    cnn: float | None = None
+    cnn_warna: bool | None = None
+    lokal: Literal["signed", "unsigned", "uncertain"] | None = None  # the local check's own status, when the CNN ran
+    cnn_area: list[float] | None = None  # CNN-first: the chance per signing area the layout offered, when more than one
 
 
 class TokenUsage(BaseModel):
@@ -201,6 +203,10 @@ class FileLog(BaseModel):
     # What decided it: the folder's name looked up in the page text ("teks"), or the employer the extractor read ("llm").
     vendor_dari: Literal["teks", "llm"] | None = None
     tanda_tangan: SignatureLog | None = None
+    tanda_tangan_vendor: SignatureLog | None = None  # the vendor signer's (owner 2026-12-08), on page p_ttd_vendor
+    # The page the vendor's signature was read on: p_ttd, or an earlier signature page when p_ttd holds no vendor block
+    # (pipeline `_vendor_page`); null when it was not read.
+    p_ttd_vendor: int | None = None
     extractor: str | None = None
     # Every extractor call for this file, in order: "teks" (masked P_id text), "nik" or "ttd" (an image crop).
     panggilan_llm: list[str] = Field(default_factory=list)
@@ -239,9 +245,14 @@ class FileResult(BaseModel):
     tanggal_selesai: date | None = None
     durasi_bulan: int | None = None
     status_ttd: SignatureStatus | None = None
+    # The vendor's signature (owner 2026-12-08); its reasons in `log.alasan` carry the `vendor_` prefix.
+    status_ttd_vendor: SignatureStatus | None = None
     keputusan: Decision = Decision.REVIEW_PRIORITY
     flags: list[str] = Field(default_factory=list)
     confidence: dict[str, float] = Field(default_factory=dict)
     # Plain-language note HR can forward to the vendor; page numbers and format issues only, never content.
     catatan_vendor: str | None = None
     log: FileLog = Field(default_factory=FileLog)
+    # The person who signs for the vendor, as Claude read it: only to find the vendor's signature. Personal data, so a
+    # private attribute, left out of every dump, export, and log.
+    _penandatangan_vendor: str | None = PrivateAttr(default=None)

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { ClaudeState, FolderListing, FolderMark, Health, Job, LatestResult, ReadMark, StartMode } from '@contract-ocr/shared-types';
+  import type { ClaudeState, FolderListing, FolderMark, Health, Job, LatestResult, ReadMark } from '@contract-ocr/shared-types';
   import { onDestroy, onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Badge from '../components/Badge.svelte';
@@ -23,20 +23,13 @@
     sortFolders,
   } from '../utils/listing.ts';
   import {
-    MODES,
-    claudeConsent,
     claudeHint,
-    claudeNotice,
+    claudeReads,
     flowDescription,
     flowLabel,
-    loadMode,
-    modeLabel,
-    pageBlocked,
     pageConsent,
     pageDescription,
-    pageFlow,
     pageNotice,
-    saveMode,
   } from '../utils/claude.ts';
   import { filePath, folderHref, jobHref } from '../utils/routes.ts';
 
@@ -67,7 +60,7 @@
   let marks = $state<Record<string, ReadMark>>({}); // this folder's PDFs that some run has read, by path
   let folderMarks = $state<Record<string, FolderMark>>({}); // how far the runs have read each subfolder, by path
   // "Unduh Excel": the selection's newest readings, after a run of the PDFs no run has read yet
-  type Blocked = 'mine' | 'unavailable' | 'claude_page'; // why the unread PDFs cannot be read now; worded at render
+  type Blocked = 'mine' | 'unavailable'; // why the unread PDFs cannot be read now; worded at render
   type Download =
     | { step: 'checking' | 'saving' }
     | { step: 'confirm' | 'starting'; unread: number; total: number }
@@ -83,9 +76,9 @@
   const downloading = $derived(
     download !== null && ['checking', 'saving', 'starting', 'reading'].includes(download.step),
   );
-  let mode = $state<StartMode>(loadMode()); // kept for this tab, so it holds while moving between folders
-  const page = $derived(mode === 'claude_page');
-  const flow = $derived(page ? pageFlow() : flowLabel(claude ?? 'off'));
+  // Claude reads the identity page when it is on; without it the same run reads everything on this laptop.
+  const page = $derived(claudeReads(claude));
+  const flow = $derived(flowLabel(claude));
 
   onMount(async () => {
     try {
@@ -135,7 +128,7 @@
   );
   const runTotal = $derived(selectedCount > 0 ? selectedTotal : currentTotal);
   // The confirmations' one-line warning; the full wording sits under their "Detail".
-  const notice = $derived(page ? pageNotice() : claudeNotice(claude));
+  const notice = $derived(pageNotice(claude));
 
   $effect(() => {
     if (selectAll) selectAll.indeterminate = someSelected && !allSelected;
@@ -229,7 +222,7 @@
     };
   }
 
-  // Unduh Excel: straight away when every PDF has a reading (anyone's, either read mode); otherwise asks to read the
+  // Unduh Excel: straight away when every PDF has a reading (anyone's, any read mode); otherwise asks to read the
   // unread ones first as a run of their own, waits for it here, then downloads.
   async function startDownload() {
     if (!listing || downloading) return;
@@ -243,13 +236,7 @@
         return;
       }
       const { unread, total } = error.counts;
-      const reason: Blocked | null = mine
-        ? 'mine'
-        : extractor?.state === 'unavailable'
-          ? 'unavailable'
-          : page && pageBlocked(claude)
-            ? 'claude_page'
-            : null;
+      const reason: Blocked | null = mine ? 'mine' : extractor?.state === 'unavailable' ? 'unavailable' : null;
       download = reason ? { step: 'blocked', unread, total, reason } : { step: 'confirm', unread, total };
       if (!reason) refreshQueue();
     }
@@ -262,7 +249,7 @@
     try {
       let job: Job | null = null;
       try {
-        job = await api.startJob({ ...picked, mode, unreadOnly: true });
+        job = await api.startJob({ ...picked, unreadOnly: true });
       } catch (error) {
         if (!(error instanceof ApiFailure && error.code === 'nothing_to_read')) throw error; // read meanwhile
       }
@@ -316,7 +303,7 @@
     starting = true;
     startError = null;
     try {
-      const job = await api.startJob({ ...selection(), mode });
+      const job = await api.startJob(selection());
       location.hash = jobHref(job.id);
     } catch (error) {
       startError = { code: failureCode(error), jobId: error instanceof ApiFailure ? error.jobId : undefined };
@@ -336,13 +323,11 @@
         ? t().browse.readerUnavailable
         : runTotal === 0
           ? t().browse.noPdfs
-          : page
-            ? pageBlocked(claude)
-            : null,
+          : null,
   );
   /** Why "Unduh Excel" cannot read the unread PDFs first, in the current language. */
   const blockedText = (reason: Blocked) =>
-    reason === 'mine' ? t().browse.blockedMine : reason === 'unavailable' ? t().browse.readerUnavailable : pageBlocked(claude);
+    reason === 'mine' ? t().browse.blockedMine : t().browse.readerUnavailable;
   const selected = $derived(selectionLabel(selectedFolders.size, selectedFiles.size));
   const scope = $derived(
     selectedCount > 0
@@ -404,17 +389,6 @@
     </div>
     {#if listing}
       <div class="run">
-        <fieldset class="modes" disabled={starting}>
-          <legend class="muted">{t().common.readMode}</legend>
-          <div class="segments">
-            {#each MODES as id (id)}
-              <label class="segment" class:active={mode === id}>
-                <input type="radio" name="read-mode" value={id} bind:group={mode} onchange={() => saveMode(id)} />
-                {modeLabel(id)}
-              </label>
-            {/each}
-          </div>
-        </fieldset>
         <span class="flow">{flow}</span>
         <div class="actions">
           <button
@@ -675,7 +649,7 @@
     <dt>{t().browse.whatIsRead}</dt>
     <dd>{scope ?? t().browse.everyPdf}</dd>
     <dt>{t().common.readMode}</dt>
-    <dd><strong>{modeLabel(mode)}: {flow}</strong></dd>
+    <dd><strong>{flow}</strong></dd>
   </dl>
   {@render warnings()}
   {@render detail(runTotal, [t().browse.canCancel])}
@@ -697,7 +671,7 @@
       <dt>{t().browse.whatIsDownloaded}</dt>
       <dd>{scope ?? t().browse.everyPdf}</dd>
       <dt>{t().common.readMode}</dt>
-      <dd><strong>{modeLabel(mode)}: {flow}</strong></dd>
+      <dd><strong>{flow}</strong></dd>
     </dl>
     {@render warnings()}
     {@render detail(download.unread, [t().browse.newRunIsYours, t().browse.leaveAnyway])}
@@ -719,10 +693,8 @@
         <p>{pageDescription()}</p>
         <p>{pageConsent(pdfs)}</p>
       {:else}
-        {@const ask = claudeConsent(claude, pdfs)}
         {@const hint = claudeHint(claude)}
-        <p>{flowDescription(claude)}</p>
-        {#if ask}<p>{ask}</p>{/if}
+        <p>{flowDescription()}</p>
         {#if hint}<p>{hint}</p>{/if}
       {/if}
       {#if active > 0}<p>{t().browse.notReadTwice}</p>{/if}
@@ -809,54 +781,6 @@
   }
   .flow {
     font-size: 13px;
-  }
-  .modes {
-    display: flex;
-    align-items: center;
-    gap: var(--blue-space-2);
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-  .modes legend {
-    float: left; /* beside the switch, not above it */
-    font-size: 13px;
-    padding: 0;
-  }
-  .segments {
-    display: inline-flex;
-    border: 1px solid var(--blue-border-strong);
-    border-radius: var(--blue-radius);
-    overflow: hidden;
-  }
-  .segment {
-    position: relative;
-    padding: var(--blue-space-1) var(--blue-space-3);
-    font-size: 13px;
-    cursor: pointer;
-    color: var(--blue-text);
-    background: var(--blue-surface);
-  }
-  .segment + .segment {
-    border-left: 1px solid var(--blue-border-strong);
-  }
-  .segment input {
-    position: absolute;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .segment.active {
-    background: var(--blue-brand-subtle);
-    color: var(--blue-brand);
-    font-weight: 600;
-  }
-  .segment:has(input:focus-visible) {
-    outline: 2px solid var(--blue-brand);
-    outline-offset: -2px;
-  }
-  .modes:disabled .segment {
-    cursor: default;
-    opacity: 0.6;
   }
   .pad {
     padding: var(--blue-space-4) var(--blue-space-5) 0;

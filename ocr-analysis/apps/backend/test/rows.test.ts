@@ -255,9 +255,10 @@ describe('read by Claude', () => {
 
   test('a name the filename does not share, or Claude is unsure of, is coloured', () => {
     const other = toRow(claude({}, { validasi_nama_file: { nama: 'tidak_cocok' } }), STANDARD);
-    expect(other.fields.name).toMatchObject({ value: 'BUDI SANTOSO', check: 'Nama file menyebut "Budi Santoso"' });
+    // a difference shows the filename's spelling, Claude's reading in the note (a misread letter, 2026-12-08)
+    expect(other.fields.name).toMatchObject({ value: 'Budi Santoso', check: 'Claude membaca "BUDI SANTOSO" di dokumen' });
     const similar = toRow(claude({ nama_karyawan: 'Budi Sant0so' }, { validasi_nama_file: { nama: 'mirip' } }), STANDARD);
-    expect(similar.fields.name).toMatchObject({ value: 'Budi Sant0so', check: 'Nama file menyebut "Budi Santoso"' });
+    expect(similar.fields.name).toMatchObject({ value: 'Budi Santoso', check: 'Claude membaca "Budi Sant0so" di dokumen' });
     const unsure = toRow(claude({ confidence: { nama: 0.6, periode: 0.6 } }), STANDARD);
     expect(unsure.fields.name.check).toBe('Claude kurang yakin membaca nama karyawan');
     expect(unsure.fields.start).toMatchObject({ value: '2045-04-16', check: 'Claude kurang yakin membaca tanggal ini' });
@@ -401,6 +402,9 @@ describe('pattern checks and Claude helping', () => {
     const full = toRow(withLog({ validasi_vendor: 'cocok', vendor_dari: 'llm' }, { vendor_dokumen: 'PT Contoh Jaya Abadi' }), FILENAME, 'PCJ');
     expect([same.fields.vendor.value, full.fields.vendor.value]).toEqual(['PT Contoh', 'PT Contoh Jaya Abadi']);
     expect(full.fields.vendor.basis).toBe('Nama lengkap dari dokumen; cocok dengan folder vendor "PCJ"');
+    // a folder holding the whole name keeps its spelling when the document prints it in capitals
+    const capitals = toRow(withLog({ validasi_vendor: 'cocok', vendor_dari: 'llm' }, { vendor_dokumen: 'PT. CONTOH JAYA' }), FILENAME, 'PT Contoh Jaya');
+    expect(capitals.fields.vendor).toMatchObject({ value: 'PT Contoh Jaya', check: null });
     // printed on the page: the lookup decided, whatever Claude read
     const printed = toRow(withLog({ validasi_vendor: 'cocok', vendor_dari: 'teks' }, { vendor_dokumen: 'PT Lain' }), FILENAME, 'PT Contoh');
     expect([printed.vendorBasis, printed.fields.vendor.basis]).toEqual(['text', 'Tercetak di dokumen']);
@@ -467,6 +471,75 @@ describe('pattern checks and Claude helping', () => {
     expect(unseen.fields.signature.value).toBeNull();
     expect(unseen.fields.signature.check).toContain('Claude tidak melihat tanda tangan');
     expect(toRow(result(null), FILENAME).signatureByClaude).toBeNull();
+  });
+
+  test('a signature the local signature model settled, decided or left unsure says so, for both parties', () => {
+    const look = (status: 'signed' | 'unsigned' | 'uncertain', reason: string) =>
+      ({
+        ...result(null),
+        status_ttd: status,
+        status_ttd_vendor: status,
+        log: { ...result(null).log, tanda_tangan: { sumber: 'pixels', cnn: 0.99 }, alasan: [reason, `vendor_${reason}`] },
+      }) as ExtractorFileResult;
+    const fields = (status: 'signed' | 'unsigned' | 'uncertain', reason: string) => toRow(look(status, reason), FILENAME).fields;
+    // assist: it settled or confirmed what the local check was not sure of
+    expect(fields('signed', 'signature_from_cnn').signature).toEqual({
+      value: 'YES',
+      check: null,
+      basis: 'Pemeriksaan lokal ragu; model tanda tangan lokal yakin ada tanda tangan karyawan',
+    });
+    expect(fields('unsigned', 'signature_cnn_agrees').vendorSignature).toEqual({
+      value: 'NO',
+      check: null,
+      basis: 'Pemeriksaan lokal dan model tanda tangan lokal sama-sama melihat tempat tanda tangan vendor kosong',
+    });
+    // first: it decided, or it was unsure and the cell stays for a person
+    expect(fields('signed', 'signature_by_cnn').signature).toEqual({
+      value: 'YES',
+      check: null,
+      basis: 'Model tanda tangan lokal melihat tanda tangan karyawan',
+    });
+    expect(fields('unsigned', 'signature_by_cnn').vendorSignature.basis).toBe(
+      'Model tanda tangan lokal melihat tempat tanda tangan vendor kosong',
+    );
+    const unsure = fields('uncertain', 'signature_cnn_unsure');
+    expect(unsure.signature).toEqual({ value: null, check: expect.stringContaining('belum yakin'), basis: null });
+    expect(unsure.vendorSignature.check).toContain('tanda tangan vendor');
+  });
+
+  test("the vendor's signature reaches its own cell, and its crop counts as a signature call", () => {
+    const read = {
+      ...result(null),
+      status_ttd: 'signed',
+      status_ttd_vendor: 'signed',
+      log: { ...result(null).log, panggilan_llm: ['ttd', 'ttd_vendor'], alasan: ['vendor_signature_from_llm'] },
+    } as ExtractorFileResult;
+    const row = toRow(read, FILENAME);
+    expect(row.vendorSignature).toBe('signed');
+    expect(row.claudeCalls.map((call) => call.kind)).toEqual(['signature', 'signature']);
+    const entity = { ...read, log: { ...read.log, panggilan_llm: ['halaman_identitas', 'entitas'] } } as ExtractorFileResult;
+    expect(toRow(entity, FILENAME).claudeCalls.map((call) => call.kind)).toEqual(['page', 'entity']);
+    expect(row.fields.vendorSignature).toEqual({
+      value: 'YES',
+      check: null,
+      basis: 'Pemeriksaan lokal ragu; Claude melihat coretan tanda tangan di potongan area tanda tangan vendor',
+    });
+    expect(row.fields.signature.basis).toBe('Ada coretan tanda tangan di atas nama karyawan'); // its own reasons only
+    // a worker from before 2026-12-08 sends none: the cell is empty and uncoloured, as on saved rows
+    expect(toRow(result(null), FILENAME).fields.vendorSignature.check).toBeNull();
+    expect(row.detail.vendorSignaturePage).toBeUndefined(); // nor its page: the signature page stands for it
+  });
+
+  test("the vendor's signature read on an earlier page points there, not at the employee's page", () => {
+    const read = {
+      ...result(null),
+      status_ttd: 'signed',
+      status_ttd_vendor: 'uncertain',
+      log: { ...result(null).log, p_ttd: 8, p_ttd_vendor: 6, alasan: ['vendor_signature_uncertain'] },
+    } as ExtractorFileResult;
+    const row = toRow(read, FILENAME);
+    expect([row.detail.signaturePage, row.detail.vendorSignaturePage]).toEqual([8, 6]);
+    expect(row.fields.vendorSignature).toEqual({ value: null, check: 'Belum pasti; lihat halaman 6', basis: null });
   });
 
   test('old no-OCR trial rows: a NIK Claude read from the whole first page is trusted only when the page confirms it', () => {

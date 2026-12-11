@@ -29,6 +29,7 @@ const months = (n: number) => `${n} ${n === 1 ? 'month' : 'months'}`;
 const DUA_MESIN = 'Dua mesin OCR lokal (Tesseract dan RapidOCR)';
 const MESIN_KEDUA_LAIN = 'mesin OCR kedua membaca lain, cocokkan angkanya';
 const CLAUDE_TANGAN = (seen: string) => `Claude ${seen} di potongan area tanda tangan`;
+const CLAUDE_TANGAN_VENDOR = (seen: string) => `Claude ${seen} di potongan area tanda tangan vendor`;
 
 const id = {
   // NIK, the no-OCR mode: Claude read the whole first page
@@ -126,11 +127,42 @@ const id = {
   'signature.claude_agrees_signed': () => `Pemeriksaan lokal kurang jelas; ${CLAUDE_TANGAN('juga melihat coretan tanda tangan')}`,
   'signature.claude_agrees_unsigned': () =>
     `Pemeriksaan lokal kurang jelas; ${CLAUDE_TANGAN('juga melihat tempat tanda tangan kosong')}`,
+  // The local signature CNN in assist mode (SIGNATURE_MODEL=assist) settled or confirmed an unsure local check
+  'signature.cnn_signed': () => 'Pemeriksaan lokal ragu; model tanda tangan lokal yakin ada tanda tangan karyawan',
+  'signature.cnn_unsigned': () => 'Pemeriksaan lokal ragu; model tanda tangan lokal yakin tempat tanda tangan karyawan kosong',
+  'signature.cnn_agrees_signed': () => 'Pemeriksaan lokal dan model tanda tangan lokal sama-sama melihat tanda tangan karyawan',
+  'signature.cnn_agrees_unsigned': () =>
+    'Pemeriksaan lokal dan model tanda tangan lokal sama-sama melihat tempat tanda tangan karyawan kosong',
+  'signature.cnn_by_signed': () => 'Model tanda tangan lokal melihat tanda tangan karyawan',
+  'signature.cnn_by_unsigned': () => 'Model tanda tangan lokal melihat tempat tanda tangan karyawan kosong',
+  'signature.cnn_unsure': (p: Page) => `Model tanda tangan lokal belum yakin; lihat${halaman(p.page)}`,
   'signature.unclear': (p: Page) => `Kurang jelas; lihat sekilas${halaman(p.page)}`,
   'signature.signed': () => 'Ada coretan tanda tangan di atas nama karyawan',
   'signature.unsigned': () => 'Tempat tanda tangan karyawan kosong',
   'signature.page_missing': () => 'Halaman tanda tangan tidak ditemukan',
   'signature.uncertain': (p: Page) => `Belum pasti; lihat${halaman(p.page)}`,
+  // SIGN VENDOR (2026-12-08); the page-level notes above serve it too
+  'vendor_signature.claude_sees_signature': (p: Page) =>
+    `Pemeriksaan lokal tidak menemukan coretan di kolom vendor, tetapi Claude melihat tanda tangan; lihat${halaman(p.page)}`,
+  'vendor_signature.claude_sees_none': (p: Page) =>
+    `Pemeriksaan lokal melihat coretan di kolom vendor, tetapi Claude tidak melihat tanda tangan; lihat${halaman(p.page)}`,
+  'vendor_signature.claude_signed': () => `Pemeriksaan lokal ragu; ${CLAUDE_TANGAN_VENDOR('melihat coretan tanda tangan')}`,
+  'vendor_signature.claude_unsigned': () => `Pemeriksaan lokal ragu; ${CLAUDE_TANGAN_VENDOR('melihat tempat tanda tangan kosong')}`,
+  'vendor_signature.claude_agrees_signed': () =>
+    `Pemeriksaan lokal kurang jelas; ${CLAUDE_TANGAN_VENDOR('juga melihat coretan tanda tangan')}`,
+  'vendor_signature.claude_agrees_unsigned': () =>
+    `Pemeriksaan lokal kurang jelas; ${CLAUDE_TANGAN_VENDOR('juga melihat tempat tanda tangan kosong')}`,
+  'vendor_signature.cnn_signed': () => 'Pemeriksaan lokal ragu; model tanda tangan lokal yakin ada tanda tangan vendor',
+  'vendor_signature.cnn_unsigned': () => 'Pemeriksaan lokal ragu; model tanda tangan lokal yakin tempat tanda tangan vendor kosong',
+  'vendor_signature.cnn_agrees_signed': () => 'Pemeriksaan lokal dan model tanda tangan lokal sama-sama melihat tanda tangan vendor',
+  'vendor_signature.cnn_agrees_unsigned': () =>
+    'Pemeriksaan lokal dan model tanda tangan lokal sama-sama melihat tempat tanda tangan vendor kosong',
+  'vendor_signature.cnn_by_signed': () => 'Model tanda tangan lokal melihat tanda tangan vendor',
+  'vendor_signature.cnn_by_unsigned': () => 'Model tanda tangan lokal melihat tempat tanda tangan vendor kosong',
+  'vendor_signature.cnn_unsure': (p: Page) => `Model tanda tangan lokal belum yakin soal tanda tangan vendor; lihat${halaman(p.page)}`,
+  'vendor_signature.signed': () => 'Ada coretan tanda tangan di atas nama penanda tangan vendor',
+  'vendor_signature.unsigned': () => 'Tempat tanda tangan vendor kosong',
+  'vendor_signature.not_read': () => 'Tidak dibaca: run ini dibuat sebelum tanda tangan vendor dibaca',
   // A note saved before the notes had keys (2026-11-16) that matches no current rule: shown as it was written.
   legacy: (p: { text: string }) => p.text,
 };
@@ -143,6 +175,7 @@ export type NoteArgs<K extends NoteKey> = Parameters<NoteTexts[K]>;
 const TWO_ENGINES = 'Both local OCR engines (Tesseract and RapidOCR)';
 const SECOND_DIFFERS = 'the second OCR engine read it differently';
 const IN_CROP = 'in a crop of the signature area';
+const IN_VENDOR_CROP = "in a crop of the vendor's signature area";
 
 const en: NoteTexts = {
   'nik.page_invalid': () => 'The NIK Claude read is not a valid NIK',
@@ -230,11 +263,37 @@ const en: NoteTexts = {
   'signature.claude_unsigned': () => `The local check was unsure; Claude saw an empty signature space ${IN_CROP}`,
   'signature.claude_agrees_signed': () => `The local check was unclear; Claude also saw signature strokes ${IN_CROP}`,
   'signature.claude_agrees_unsigned': () => `The local check was unclear; Claude also saw an empty signature space ${IN_CROP}`,
+  'signature.cnn_signed': () => "The local check was unsure; the local signature model is sure the employee signed",
+  'signature.cnn_unsigned': () => "The local check was unsure; the local signature model is sure the employee's space is empty",
+  'signature.cnn_agrees_signed': () => "The local check and the local signature model both see the employee's signature",
+  'signature.cnn_agrees_unsigned': () => "The local check and the local signature model both see the employee's space empty",
+  'signature.cnn_by_signed': () => "The local signature model sees the employee's signature",
+  'signature.cnn_by_unsigned': () => "The local signature model sees the employee's signature space empty",
+  'signature.cnn_unsure': (p) => `The local signature model is not sure;${lookAt(p.page)}`,
   'signature.unclear': (p) => `Unclear; take a quick look${p.page ? ` at page ${p.page}` : ''}`,
   'signature.signed': () => "Signature strokes above the employee's name",
   'signature.unsigned': () => "The employee's signature space is empty",
   'signature.page_missing': () => 'Signature page not found',
   'signature.uncertain': (p) => `Not certain yet;${lookAt(p.page)}`,
+  'vendor_signature.claude_sees_signature': (p) =>
+    `The local check found no strokes in the vendor's column, but Claude sees a signature;${lookAt(p.page)}`,
+  'vendor_signature.claude_sees_none': (p) =>
+    `The local check found strokes in the vendor's column, but Claude sees no signature;${lookAt(p.page)}`,
+  'vendor_signature.claude_signed': () => `The local check was unsure; Claude saw signature strokes ${IN_VENDOR_CROP}`,
+  'vendor_signature.claude_unsigned': () => `The local check was unsure; Claude saw an empty signature space ${IN_VENDOR_CROP}`,
+  'vendor_signature.claude_agrees_signed': () => `The local check was unclear; Claude also saw signature strokes ${IN_VENDOR_CROP}`,
+  'vendor_signature.claude_agrees_unsigned': () =>
+    `The local check was unclear; Claude also saw an empty signature space ${IN_VENDOR_CROP}`,
+  'vendor_signature.cnn_signed': () => 'The local check was unsure; the local signature model is sure the vendor signed',
+  'vendor_signature.cnn_unsigned': () => "The local check was unsure; the local signature model is sure the vendor's space is empty",
+  'vendor_signature.cnn_agrees_signed': () => "The local check and the local signature model both see the vendor's signature",
+  'vendor_signature.cnn_agrees_unsigned': () => "The local check and the local signature model both see the vendor's space empty",
+  'vendor_signature.cnn_by_signed': () => "The local signature model sees the vendor's signature",
+  'vendor_signature.cnn_by_unsigned': () => "The local signature model sees the vendor's signature space empty",
+  'vendor_signature.cnn_unsure': (p) => `The local signature model is not sure of the vendor's signature;${lookAt(p.page)}`,
+  'vendor_signature.signed': () => "Signature strokes above the vendor signer's name",
+  'vendor_signature.unsigned': () => "The vendor's signature space is empty",
+  'vendor_signature.not_read': () => "Not read: this run was made before the vendor's signature was read",
   legacy: (p) => p.text,
 };
 

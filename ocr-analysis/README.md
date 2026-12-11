@@ -38,7 +38,8 @@ it has not been reviewed for go-live.
      checks it against the document. A rerun of the 47 files that sent text in the two fallback runs: titles
      right 39 to 42, unmarked mistakes 2 to 1, yellow titles 12 to 18. The one left, `Kurlr`, was read locally
      at confidence 0.91, so Claude never judged it.
-   - It gets a crop of the NIK line or the signature area only when the local check is unsure.
+   - It gets a crop of the signature area only when the local check is unsure. The NIK is read locally only
+     (owner 2026-12-11; until then a crop of an unsure NIK line went to Claude too).
    - It never gets a whole page in the default mode. In the "Claude baca halaman" mode (2026-11-16, approved by
      the mentor) it gets the identity page as an image with the NIK blacked out (a native PDF's masked text instead,
      2026-11-18), and reads the name, dates and job title from it; the NIK and signature stay local. If the NIK can't be located, the image isn't sent.

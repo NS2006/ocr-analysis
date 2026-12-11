@@ -5,15 +5,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from dataclasses import dataclass, field
-from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePath
 
 import cv2
 import numpy as np
 from rapidfuzz import fuzz
 
-from contract_extractor.common.config import Settings
+from contract_extractor.common.config import Settings, SignatureModelSettings
 from contract_extractor.extractor_method.llm.base import (
     ExtractionResult,
     Extractor,
@@ -43,8 +44,8 @@ from contract_extractor.common.models import (
     TokenUsage,
 )
 from contract_extractor.document.ocr.engine import OcrRunner
-from contract_extractor.document.ocr.preprocess import deskew, straighten
-from contract_extractor.document.pdf.objects import Box, read_page_objects
+from contract_extractor.document.ocr.preprocess import deskew, deskew_region, straighten
+from contract_extractor.document.pdf.objects import Box, PageObjects, read_page_objects
 from contract_extractor.document.pdf.reader import (
     DocumentRead,
     InputRejected,
@@ -72,14 +73,16 @@ from contract_extractor.extractor_method.pattern.filename import (
     name_printed,
     normalize_name,
     parse_filename,
+    same_name,
 )
 from contract_extractor.identity_page import masked_jpegs
 from contract_extractor.signature.ink import find_meterai
+from contract_extractor.signature.model import SignatureModel, load_signature_model
 from contract_extractor.extractor_method.llm.masking import mask_all_numbers, PAGE_SEPARATOR, MaskLeakError, mask_pages, mask_text
-from contract_extractor.extractor_method.pattern.nik import check_nik, find_nik, nik_spot
+from contract_extractor.extractor_method.pattern.nik import find_nik
 from contract_extractor.extractor_method.pattern.position import SAME_POSITION, find_position
 from contract_extractor.document.pages.page_classify import vendor_note
-from contract_extractor.document.pages.page_selection import select_pages
+from contract_extractor.document.pages.page_selection import SIGNATURE_THRESHOLD, score_page, select_pages
 from contract_extractor.extractor_method.pattern.period_regex import dates_in_text, find_period
 from contract_extractor.extractor_method.pattern.vendor import vendor_in_text
 from contract_extractor.scoring import (
@@ -93,7 +96,10 @@ from contract_extractor.scoring import (
 )
 from contract_extractor.signature.signature import (
     ANCHOR_NAME,
+    SOURCE_DIGITAL,
+    SignatureResult,
     detect_signature,
+    detect_vendor_signature,
     employee_labels,
     employee_name_printed,
 )
@@ -135,26 +141,30 @@ REASON_NIK_CONFLICT = "nik_conflict"
 REASON_NIK_BIRTH_DATE_MISMATCH = "nik_birth_date_mismatch"
 REASON_NIK_GENDER_MISMATCH = "nik_gender_mismatch"
 REASON_NIK_FROM_OCR = "nik_from_ocr"
-# More than 16 digits followed the label and one 16-digit window was picked: a person or a crop checks it. On the
+# More than 16 digits followed the label and one 16-digit window was picked: a person checks it. On the
 # website run of 300 synthetic contracts (2026-11-04) one such pick had the first 3 digits wrong and passed both checks.
 REASON_NIK_DIGITS_REPAIRED = "nik_digits_repaired"
-REASON_NIK_FROM_LLM = "nik_from_llm"  # the local reading was unsure; the extractor's reading of a crop is used
-REASON_NIK_LLM_DIFFERS = "nik_llm_differs"  # the extractor read other digits from the crop, not used
-_LOCAL_NIK_REASONS = (
-    REASON_NIK_NOT_FOUND,
-    REASON_NIK_INVALID,
-    REASON_NIK_BIRTH_DATE_MISMATCH,
-    REASON_NIK_GENDER_MISMATCH,
-    REASON_NIK_FROM_OCR,
-    REASON_NIK_DIGITS_REPAIRED,
-)
 REASON_SIGNATURE_FROM_LLM = "signature_from_llm"  # the local check was unsure; the extractor's look at a crop decided
+# The signature CNN (settings.signature_model, mode assist) decided a local check that was undecided, or agreed, sure
+# of itself, with one that was unsure (not clear on a scan or photo, unsigned on a text-layer page); no crop then went
+# to the extractor. Trained on synthetic crops only: its thresholds are not calibrated on real contracts yet.
+REASON_SIGNATURE_FROM_CNN = "signature_from_cnn"
+REASON_SIGNATURE_CNN_AGREES = "signature_cnn_agrees"
+# CNN-first mode (settings.signature_model.mode first, owner 2026-12-10): the CNN decided, sure of itself; or it was
+# not sure, and the crop goes to the extractor when there is one, else the signature stays undecided. The local ink
+# check's verdict plays no part (owner 2026-12-11: its alarm, when it clearly read the opposite, fired 4 times on the
+# 973 synthetic scans and photos, each time against a right CNN reading).
+REASON_SIGNATURE_BY_CNN = "signature_by_cnn"
+REASON_SIGNATURE_CNN_UNSURE = "signature_cnn_unsure"
 REASON_SIGNATURE_LLM_DIFFERS = "signature_llm_differs"  # the local check read unsigned; the extractor saw a signature
 # A scan or photo the local check read signed; the extractor saw no signature in the crop. On the 800-contract website
 # run (2026-11-04) the ink check read a black-and-white scan with only a meterai as signed, and nothing marked it.
 REASON_SIGNATURE_LLM_SEES_NONE = "signature_llm_sees_none"
 # A local signed or unsigned the ink check called not clear; the extractor's look at the crop saw the same, sure enough.
 REASON_SIGNATURE_LLM_AGREES = "signature_llm_agrees"
+# The vendor's signature (owner 2026-12-08) gives the same reasons as the employee's, each with this prefix.
+VENDOR_REASON_PREFIX = "vendor_"
+CALL_VENDOR_SIGNATURE = "ttd_vendor"
 COMPONENT_NIK = "nik"
 COMPONENT_VENDOR = "vendor"
 REASON_VENDOR_NOT_IN_SOURCE = "vendor_not_in_source"  # the vendor folder's name is not printed on the read pages
@@ -166,6 +176,7 @@ REASON_IDENTITY_IMAGE_NOT_SENT = "identity_image_not_sent"
 # ... or, for a native identity page, they came from its masked text layer instead of an image (owner 2026-11-18).
 REASON_IDENTITY_TEXT = "read_identity_text"
 CALL_IDENTITY_PAGE = "halaman_identitas"
+CALL_ENTITY = "entitas"  # a later page naming the client or work location, every number masked (`_entity_past_identity`)
 # `validasi_nama_file` key set when the filename's name was confirmed in the signature block, not on the identity page.
 NAME_PAGE_KEY, NAME_PAGE_SIGNATURE = "nama_halaman", "tanda_tangan"
 # Set when the second OCR's reading completed a period Tesseract's text left a date of unread.
@@ -186,8 +197,14 @@ SIGNATURE_DPI = 300  # native pages; scans reuse the OCR read resolution so word
 # Claude said signed 27 times, all signed, and never for any of about 55 unsigned crops; 9 of the 27 came at 0.80 to
 # 0.88 and stayed uncertain under a 0.9 bar. In the rerun on the regenerated 300 Claude said unsigned 55 times: the
 # one wrong answer (a signed crop half under a black meterai) came at 0.80, every right one at 0.87 or more.
-LLM_SIGNED_CONF = 0.8
+# Raised from 0.80 to 0.85 (owner 2026-12-09): on the 973 synthetic scans and photos (2026-12-08 run) Claude decided
+# signed at 0.80-0.84 twice for a signature the local check left undecided; one was an unsigned contract with only a
+# meterai, the silent wrong YES this bar exists to stop, the other a signed one that now goes yellow.
+LLM_SIGNED_CONF = 0.85
 LLM_UNSIGNED_CONF = 0.85
+# How sure a "signed" must be to contradict a local unsigned and send the signature to a person. Kept at the old
+# signed bar: a lower bar here only adds yellow, never a wrong value.
+LLM_SIGNED_DIFFERS_CONF = 0.8
 # How sure the extractor must be to settle a local signed or unsigned that the ink check called not clear (ink near
 # its threshold): the same answer this surely makes it sure. On the 973 synthetic scans and photos of both datasets
 # (benchmark, 2026-11-13, Haiku 5.5) Claude agreed at 0.85 or more with 371 such signatures and 370 were right; the
@@ -203,18 +220,73 @@ _LEVEL_ORDER = (Level.GREEN, Level.YELLOW, Level.RED)
 _NEEDS_OCR = (PageKind.SCAN, PageKind.HYBRID, PageKind.UNCLASSIFIED)
 # Scanned pages past the identity page that OCR reads at most, for a period or title the identity page lacks: each
 # costs seconds of CPU, and the clause that lacks is usually on the next page (see `_read_past_identity`).
-EXTRA_SCAN_PAGES = 3
+EXTRA_SCAN_PAGES = 1
+# Scanned pages past the identity page that OCR reads at most for the client or work location Claude found none of on
+# the identity page (`_entity_past_identity`): one vendor names it only in Pasal 12, page 3 or 4 of 5.
+EXTRA_ENTITY_SCANS = 3
 EXTRA_PERIOD, EXTRA_POSITION, EXTRA_ENTITY = "periode", "posisi", "entitas"
-# A page that names the client or the work location (ENTITAS): `pemberi kerja (PT ...)`, `klien PT ...`,
-# `Lokasi Kerja : ...`, `ditempatkan di PT ...`. The word "klien" alone names nobody.
+# A later page that names the client or the work location (ENTITAS): `pemberi kerja (PT ...)`, `klien PT ...`,
+# `Lokasi Kerja : ...`, `Penempatan : ...`, `ditempatkan di/pada PT ...`, `perusahaan pengguna jasa ..., yaitu PT ...`.
+# The word "klien" alone names nobody.
 _ENTITY_NAMED = re.compile(
-    r"pemberi\s+kerja\s*[:(]?\s*(?:pt|cv)\b|\bklien\s*[:(]?\s*(?:pt|cv)\b|lokasi\s+kerja\s*(?::|di\b)"
-    r"|ditempatkan\s+di\s+(?:pt|cv)\b|perusahaan\s+pengguna\s*[:(]?\s*(?:pt|cv)\b",
+    r"pemberi\s+kerja\s*[:(]?\s*(?:pt|cv)\b|\bklien\s*[:(]?\s*(?:pt|cv)\b|lokasi\s+kerja\s*(?::|di\b)|penempatan\s*:"
+    r"|ditempatkan\s+(?:di|pada)\s+(?:pt|cv)\b|perusahaan\s+pengguna(?:\s+jasa)?\b[^.]{0,80}?\b(?:pt|cv)\b",
     re.IGNORECASE,
 )
 # Scanned pages before the last that OCR reads at most, from the end backward, while no page read scores as the
 # signature page (see `_select_and_read`). Native pages are always all scored: their text layer costs nothing.
 EXTRA_SIGNATURE_SCANS = 3
+
+
+@dataclass(frozen=True)
+class _SignatureImages:
+    """The signature page as the signature checks read it: `image` with any meterai's colours whitened, its pixels
+    lined up with the page's word boxes; `plain` the same before whitening, for the crops sent to the extractor."""
+
+    native: bool
+    image: np.ndarray
+    plain: np.ndarray
+    meterai: list[Box]  # page fractions
+    objects: PageObjects | None
+    colour: np.ndarray | None = None  # the page in RGB before straightening, for the signature CNN
+    angle: float = 0.0  # the straightening `image` got (degrees), applied to `colour`'s crops
+
+
+@dataclass(frozen=True)
+class _Cnn:
+    """The signature CNN and what it may do (settings.signature_model), for a run with it on."""
+
+    model: SignatureModel
+    settings: SignatureModelSettings
+
+
+def _signature_cnn(settings: Settings) -> _Cnn | None:
+    """The signature CNN when it is on; the model file is loaded once per process (a missing one raises
+    SignatureModelUnavailable, which the CLI and the website worker check on start)."""
+    chosen = settings.signature_model
+    if chosen.mode == "off":
+        return None
+    return _Cnn(load_signature_model(chosen.model_path, chosen.threads), chosen)
+
+
+@dataclass(frozen=True)
+class _Side:
+    """Whose signature a check reads: the employee's, or the vendor signer's (owner 2026-12-08). The names of the
+    FileResult and FileLog fields it writes, its confidence key, its crop task and call, and its reasons' prefix."""
+
+    status: str
+    log: str
+    key: str
+    task: ImageTask
+    call: str
+    prefix: str
+
+
+_EMPLOYEE = _Side("status_ttd", "tanda_tangan", "ttd", ImageTask.SIGNATURE, "ttd", "")
+_VENDOR = _Side(
+    "status_ttd_vendor", "tanda_tangan_vendor", "ttd_vendor", ImageTask.VENDOR_SIGNATURE, CALL_VENDOR_SIGNATURE,
+    VENDOR_REASON_PREFIX,
+)
 
 
 @dataclass
@@ -229,9 +301,12 @@ class _PagesRead:
     second_tried: bool = False
     # EXTRA_PERIOD/EXTRA_POSITION -> a page past the identity pages that field was read from (`_read_past_identity`).
     extra: dict[str, PageText] = field(default_factory=dict)
-    # The 'claude_page' mode: a page past the identity pages that names the client or work location, sent with every
-    # number masked (`_read_past_identity`, `_entity_text`).
-    entity: PageText | None = None
+    # Every page between the identity and signature pages read so far, each read at most once per file: None when its
+    # OCR failed the quality check (`_middle_pages`).
+    middle: dict[int, PageText | None] = field(default_factory=dict)
+    # Each page a signature check read, rendered once (`_signature_images`): the signature page, which both parties sign
+    # on, and any earlier page the vendor's signature was looked for on (`_vendor_page`).
+    signature_images: dict[int, _SignatureImages] = field(default_factory=dict)
 
     @property
     def extra_pages(self) -> list[PageText]:
@@ -443,17 +518,13 @@ def _read_past_identity(
     parsed: ParsedFilename,
     pages: _PagesRead,
     ocr: OcrRunner | None,
-    entity: bool = False,
 ) -> None:
     """Tahap 2b. Some contracts state the period or the title past the first page: of 12 real vendor contracts
     (2026-12-07), 3 had the period only on page 4 of 8 and 3 the title only on page 2 of 5. When the identity pages give
     no period at all (no date, no conflict, and the filename's dates not printed) or no title, the pages between the
-    identity and signature pages are read in order: a native page from its text layer, cheaply, and a scanned page by
-    OCR, at most EXTRA_SCAN_PAGES and only when it passes the quality check. The first page whose patterns read a
-    complete period without a conflict, or a title, is kept for that field (`pages.extra`). Its masked text joins the
-    text sent for a native file, but it is never read for the NIK, and its period never mixes with the identity pages'
-    dates. With `entity` (the 'claude_page' mode, owner 2026-12-07) the same search looks for the first page naming the
-    client or work location when the identity pages name none (`pages.entity`): one vendor names it only on page 3."""
+    identity and signature pages are read in order (`_middle_pages`). The first page whose patterns read a complete
+    period without a conflict, or a title, is kept for that field (`pages.extra`). Its masked text joins the text sent
+    for a native file, but it is never read for the NIK, and its period never mixes with the identity pages' dates."""
     if not pages.p_id_pages or not result.log.p_id:
         return
     regex = find_period(PAGE_SEPARATOR.join(page.text for page in pages.p_id_pages))
@@ -461,27 +532,10 @@ def _read_past_identity(
         parsed, pages.p_id_pages
     )
     need_title = find_position(pages.p_id_pages).log.status is PositionStatus.MISSING
-    need_entity = entity and not any(_ENTITY_NAMED.search(page.text) for page in pages.p_id_pages)
-    if not (need_period or need_title or need_entity):
+    if not (need_period or need_title):
         return
-    first = max(result.log.p_id) + 1
-    end = result.log.p_ttd if result.log.p_ttd is not None and result.log.p_ttd >= first else doc.n_pages + 1
-    middle = [n for n in range(first, end) if n in doc.kinds and n not in doc.blank]
-    native = {page.number: page for page in read_native_pages(data, [n for n in middle if doc.kinds[n] is PageKind.NATIVE])}
-    scans = [n for n in middle if doc.kinds[n] in _NEEDS_OCR][:EXTRA_SCAN_PAGES] if ocr is not None else []
-    renderer = PageRenderer(data, pages.turns) if scans else None
-    try:
-        for number in middle:
-            page = native.get(number)
-            if page is not None and "text_layer" not in result.log.komponen_halaman.get(number, []):
-                result.log.komponen_halaman.setdefault(number, []).append("text_layer")
-            elif number in scans and renderer is not None and ocr is not None:
-                outcome = ocr.read(renderer, number)
-                result.log.komponen_halaman.setdefault(number, []).append(f"{outcome.engine or 'none'}@{ocr.read_dpi}dpi")
-                result.log.ocr_conf[number] = round(outcome.mean_conf, 3)
-                page = outcome.page if outcome.passed else None  # a failed read could split digits that masking misses
-            if page is None:
-                continue
+    with closing(_middle_pages(data, doc, result, pages, ocr, EXTRA_SCAN_PAGES)) as middle:
+        for page in middle:
             if need_period and EXTRA_PERIOD not in pages.extra:
                 found = find_period(page.text)
                 if found.tanggal_mulai and found.tanggal_selesai and not found.ambigu:
@@ -489,25 +543,60 @@ def _read_past_identity(
             if need_title and EXTRA_POSITION not in pages.extra:
                 if find_position([page]).log.status is PositionStatus.FOUND:
                     pages.extra[EXTRA_POSITION] = page
-            if need_entity and pages.entity is None and _ENTITY_NAMED.search(page.text):
-                pages.entity = page
-            if (
-                (EXTRA_PERIOD in pages.extra or not need_period)
-                and (EXTRA_POSITION in pages.extra or not need_title)
-                and (pages.entity is not None or not need_entity)
-            ):
+            if (EXTRA_PERIOD in pages.extra or not need_period) and (EXTRA_POSITION in pages.extra or not need_title):
                 break
+    result.log.halaman_tambahan = {key: page.number for key, page in sorted(pages.extra.items())}
+
+
+def _middle_pages(
+    data: bytes,
+    doc: DocumentRead,
+    result: FileResult,
+    pages: _PagesRead,
+    ocr: OcrRunner | None,
+    max_scans: int,
+    backward: bool = False,
+) -> Iterator[PageText]:
+    """The pages between the identity and signature pages, in order (`backward`: from the signature page back): a
+    native page from its text layer, cheaply, and a scanned page by OCR, the first `max_scans` of them in that order and
+    only when it passes the quality check (a failed read could split digits that masking misses). Each page is read at
+    most once per file (`pages.middle`), so a later search reuses what an earlier one read. Close the generator when
+    done (`contextlib.closing`): it holds the renderer."""
+    first = max(result.log.p_id) + 1
+    end = result.log.p_ttd if result.log.p_ttd is not None and result.log.p_ttd >= first else doc.n_pages + 1
+    middle = [n for n in range(first, end) if n in doc.kinds and n not in doc.blank]
+    if backward:
+        middle.reverse()
+    natives = [n for n in middle if doc.kinds[n] is PageKind.NATIVE and n not in pages.middle]
+    native = {page.number: page for page in read_native_pages(data, natives)} if natives else {}
+    scans = [n for n in middle if doc.kinds[n] in _NEEDS_OCR][:max_scans] if ocr is not None else []
+    renderer: PageRenderer | None = None
+    try:
+        for number in middle:
+            if number not in pages.middle:
+                page = native.get(number)
+                if page is not None:
+                    if "text_layer" not in result.log.komponen_halaman.get(number, []):
+                        result.log.komponen_halaman.setdefault(number, []).append("text_layer")
+                elif number in scans and ocr is not None:
+                    renderer = renderer or PageRenderer(data, pages.turns)
+                    outcome = ocr.read(renderer, number)
+                    result.log.komponen_halaman.setdefault(number, []).append(f"{outcome.engine or 'none'}@{ocr.read_dpi}dpi")
+                    result.log.ocr_conf[number] = round(outcome.mean_conf, 3)
+                    page = outcome.page if outcome.passed else None
+                else:
+                    continue  # past the OCR budget, or no text layer: never read
+                pages.middle[number] = page
+            if pages.middle[number] is not None:
+                yield pages.middle[number]
     finally:
         if renderer is not None:
             renderer.close()
-    result.log.halaman_tambahan = {key: page.number for key, page in sorted(pages.extra.items())}
-    if pages.entity is not None:
-        result.log.halaman_tambahan[EXTRA_ENTITY] = pages.entity.number
 
 
 def _sent_pages(result: FileResult) -> list[int]:
     """The pages whose masked text or image goes to the extractor: the identity pages and any extra page."""
-    extra = [n for key, n in result.log.halaman_tambahan.items() if key != EXTRA_ENTITY]  # entity: `_entity_text`
+    extra = [n for key, n in result.log.halaman_tambahan.items() if key != EXTRA_ENTITY]  # its own call: `_entity_past_identity`
     return sorted({*result.log.p_id, *extra})
 
 
@@ -587,18 +676,6 @@ def _page_image(renderer: PageRenderer, page: PageText, ocr: OcrRunner | None) -
     if ocr is None:
         return None
     return straighten(renderer.render_gray(page.number, ocr.read_dpi))[0]
-
-
-def _needs_nik_crop(log: NikLog, from_text_layer: bool) -> bool:
-    """The local reading is unsure: no NIK, an unreadable one, one picked from a longer run of digits, one the printed
-    birth date or gender contradicts, or one read by OCR that the printed birth date and gender do not both confirm.
-    Two different NIKs are not a reading problem, and a crop cannot tell whose each one is."""
-    if log.status is NikStatus.CONFLICT:
-        return False
-    checks = (log.tanggal_lahir, log.jenis_kelamin)
-    if log.status is not NikStatus.FOUND or log.deret_panjang or NikCheck.MISMATCH in checks:
-        return True
-    return not from_text_layer and checks != (NikCheck.MATCH, NikCheck.MATCH)
 
 
 def _needs_second_nik(result: FileResult) -> bool:
@@ -718,56 +795,6 @@ def _second_read(
         same = _same_title(other_title, result.posisi)
         result.log.posisi.pembaca_kedua = "tidak_terbaca" if other_title is None else "sama" if same else "beda"
     return level
-
-
-def _read_nik_crop(
-    data: bytes, result: FileResult, pages: _PagesRead, extractor: Extractor | None, ocr: OcrRunner | None, level: Level
-) -> Level:
-    """Tahap 3, crop part: when the local NIK reading is unsure, a crop of only the line holding the NIK digits goes to
-    the extractor, never the page. Its NIK must pass the same local checks to be used: in place of a missing or
-    contradicted local reading, and green only when the printed birth date and gender both confirm it. The same
-    digits as the local reading count as a text layer's; other digits that cannot replace it make the NIK yellow."""
-    local, p_id_pages = result.log.nik, pages.p_id_pages
-    if extractor is None or local is None or not p_id_pages or local.pembaca_kedua == "sama":
-        return level  # two local engines already agree on every digit: nothing is sent
-    if not _needs_nik_crop(local, all(page.source == "text_layer" for page in p_id_pages)):
-        return level
-    spot = nik_spot(p_id_pages)
-    if spot is None:
-        return level
-    page = p_id_pages[spot.page]
-    with PageRenderer(data, pages.turns) as renderer:
-        image = _page_image(renderer, page, ocr)
-    if image is None:
-        return level
-    result.log.komponen_halaman.setdefault(page.number, []).append(f"{extractor.name}:potongan_nik")
-    try:
-        answer = extractor.read_image(ImageTask.NIK, _png(image, spot.box))
-    except ExtractorError as exc:
-        _count_call(result, extractor, "nik", exc.usage)
-        _add_reason(result, f"{REASON_EXTRACTOR_ERROR}:{exc.kind}")
-        return level
-    _count_call(result, extractor, "nik", answer.usage)
-    if answer.nik is None:
-        local.llm = "tidak_terbaca"
-        return level
-    if answer.nik == result.nik:
-        local.llm = "sama"
-        result.log.alasan = [r for r in result.log.alasan if r not in (REASON_NIK_FROM_OCR, REASON_NIK_DIGITS_REPAIRED)]
-        return nik_level(local, True)  # two readers agree on every digit
-    checked = check_nik(answer.nik, p_id_pages, spot)
-    checks = (checked.tanggal_lahir, checked.jenis_kelamin)
-    confirmed = checks == (NikCheck.MATCH, NikCheck.MATCH)
-    if checked.status is NikStatus.FOUND and NikCheck.MISMATCH not in checks and (result.nik is None or confirmed):
-        checked.llm = "dipakai"
-        result.nik, result.log.nik = answer.nik, checked
-        result.confidence["nik"] = round(answer.confidence, 3)
-        result.log.alasan = [r for r in result.log.alasan if r not in _LOCAL_NIK_REASONS]
-        _add_reason(result, REASON_NIK_FROM_LLM)
-        return Level.GREEN if confirmed else Level.YELLOW
-    local.llm = "beda"
-    _add_reason(result, REASON_NIK_LLM_DIFFERS)
-    return _worst(level, Level.YELLOW)
 
 
 def _read_position(result: FileResult, p_id_pages: list[PageText], extra_page: PageText | None = None) -> None:
@@ -952,6 +979,8 @@ def _extract(
         level = pattern_level or _check_without_extractor(result, parsed, p_id_pages, p_ttd_page, second_pages)
         return {"extraction": level}
     _count_call(result, extractor, "teks", extraction.usage)
+    if context:
+        _keep_signer(result, extraction)
     verified = verify_extraction(extraction, payload, result.log.periode_regex)
     result.vendor_dokumen = verified.vendor  # decides only a vendor folder the pages do not print (`_check_vendor`)
     if not assist or title_unsure:
@@ -965,6 +994,12 @@ def _extract(
         result.log.llm_cadangan = True
     levels = _use_extraction(result, verified, extraction, parsed, p_id_pages)
     return _use_filename_check(result, extraction.nama_file, levels) if context and extraction.nama_file else levels
+
+
+def _keep_signer(result: FileResult, answer: ExtractionResult) -> None:
+    """The vendor signer's name Claude read, kept in memory only, to find the vendor's signature (`_vendor_signature`)."""
+    signer = answer.penandatangan_vendor.nilai
+    result._penandatangan_vendor = signer.strip() if signer and signer.strip() else None
 
 
 def _use_extraction(
@@ -1015,10 +1050,10 @@ def _read_identity_image(
     ocr: OcrRunner | None,
     context: FileContext | None = None,
 ) -> dict[str, Level] | None:
-    """Tahap 3 in the 'claude_page' mode (owner 2026-11-16): Claude reads the name, period, title and employer from
+    """Tahap 3 in the website's flow (owner 2026-11-16, its only mode since 2026-12-10): Claude reads the name, period, title and employer from
     the identity page image with the NIK blacked out (`identity_page`), in place of the patterns and the masked text.
     None when nothing could be read this way: no extractor, the NIK not located (so the image is never sent), or the
-    call failed. The caller then reads the masked text as in the OCR mode, so a file is never left worse off."""
+    call failed. The caller then sends the masked text of what the patterns leave unsure, so a file is never left worse off."""
     if extractor is None or not pages.p_id_pages:
         return None
     # An extra page (`_read_past_identity`) is never sent as an image: a page past the identity page may hold the
@@ -1038,6 +1073,8 @@ def _read_identity_image(
         return None
     _count_call(result, extractor, CALL_IDENTITY_PAGE, answer.usage)
     _add_reason(result, REASON_IDENTITY_IMAGE)
+    if context:
+        _keep_signer(result, answer)
     levels = _use_page_answer(result, answer, parsed)
     return _use_filename_check(result, answer.nama_file, levels) if context and answer.nama_file else levels
 
@@ -1089,20 +1126,58 @@ def _use_page_answer(result: FileResult, answer: ExtractionResult, parsed: Parse
     return levels
 
 
-def _entity_text(pages: _PagesRead, in_payload: bool, max_chars: int) -> str | None:
-    """The page naming the client or work location, for the 'claude_page' call, with every number masked (owner
-    2026-12-07: a later page may hold the salary or other figures, and the name needs none). None without such a page,
-    when that page already goes in the masked text (`in_payload`), or when masking fails closed."""
-    page = pages.entity
-    if page is None or (in_payload and page.number in {p.number for p in pages.extra_pages}):
-        return None
+def _entity_past_identity(
+    data: bytes,
+    doc: DocumentRead,
+    result: FileResult,
+    pages: _PagesRead,
+    ocr: OcrRunner | None,
+    extractor: Extractor,
+    filename: str,
+    max_chars: int,
+) -> None:
+    """The 'claude_page' mode, after Claude read the identity page with the file name (owner 2026-12-07, 2026-12-08):
+    when it found no client or work location there, the first later page naming one (`_ENTITY_NAMED`, before the
+    signature page) goes to Claude in a call of its own, as text with every number masked, since such a page may hold
+    the salary. Searching only now spares the OCR of later pages whenever page 1 names it: on the 973-scan benchmark of
+    2026-12-07 the search ran before the call and read 1.1 more pages per file, 43% of them for a client page 1 named.
+    Of Claude's answer only the document's ENTITAS and its verdict are used."""
+    if result.entitas_dokumen or not pages.p_id_pages or not result.log.p_id:
+        return
+    with closing(_middle_pages(data, doc, result, pages, ocr, EXTRA_ENTITY_SCANS)) as middle:
+        page = next((page for page in middle if _ENTITY_NAMED.search(page.text)), None)
+    if page is None:
+        return
+    context = _file_context(filename, result.vendor)
     try:
-        return mask_all_numbers(page.text)[:max_chars]  # masked first, so a cut never leaves part of a number
+        text = mask_all_numbers(page.text)[:max_chars]  # masked first, so a cut never leaves part of a number
     except MaskLeakError:
-        return None
+        return
+    if context is None:
+        return
+    result.log.halaman_tambahan[EXTRA_ENTITY] = page.number
+    result.log.komponen_halaman.setdefault(page.number, []).append(f"{extractor.name}:{CALL_ENTITY}")
+    try:
+        answer = extractor.extract(text, context)
+    except ExtractorError as exc:
+        _count_call(result, extractor, CALL_ENTITY, exc.usage)
+        _add_reason(result, f"{REASON_EXTRACTOR_ERROR}:{exc.kind}")
+        return
+    _count_call(result, extractor, CALL_ENTITY, answer.usage)
+    if answer.nama_file is not None:
+        _use_entity(result, answer.nama_file.entitas_dokumen, answer.nama_file.entitas_cocok)
 
 
-def _file_context(filename: str, vendor: str | None, entity_page: str | None = None) -> FileContext | None:
+def _use_entity(result: FileResult, printed: str | None, verdict: str) -> None:
+    """The client or work location the document prints, the one the file name's ENTITAS names (owner 2026-12-07); the
+    ENTITAS found in it counts as a match whatever Claude's verdict, as with the vendor."""
+    result.entitas_dokumen = printed
+    if result.entitas and printed:
+        same = verdict == "cocok" or vendor_in_text(result.entitas, printed)
+        result.log.validasi_entitas = (Match.COCOK if same else Match.TIDAK_COCOK).value
+
+
+def _file_context(filename: str, vendor: str | None) -> FileContext | None:
     """The file name and vendor folder for the 'claude_page' call, masked as the page text is (owner 2026-12-07: Claude
     splits the file name and judges it against the document). None when masking fails closed: then nothing of the
     name is sent, and the local filename checks run instead."""
@@ -1111,7 +1186,7 @@ def _file_context(filename: str, vendor: str | None, entity_page: str | None = N
         folder = mask_text(vendor).text if vendor else None
     except MaskLeakError:
         return None
-    return FileContext(filename=name, vendor_folder=folder, entity_page=entity_page)
+    return FileContext(filename=name, vendor_folder=folder)
 
 
 def _use_filename_check(result: FileResult, check: FilenameCheck, levels: dict[str, Level]) -> dict[str, Level]:
@@ -1123,12 +1198,7 @@ def _use_filename_check(result: FileResult, check: FilenameCheck, levels: dict[s
         nama=check.nama, tanggal_mulai=check.tanggal_mulai, tanggal_selesai=check.tanggal_selesai, entitas=check.entitas
     )
     result.entitas = check.entitas
-    # The client or work location the document prints, the one the file name's ENTITAS names (owner 2026-12-07); the
-    # ENTITAS found in it counts as a match whatever Claude's verdict, as with the vendor below.
-    result.entitas_dokumen = check.entitas_dokumen
-    if check.entitas and check.entitas_dokumen:
-        same = check.entitas_cocok == "cocok" or vendor_in_text(check.entitas, check.entitas_dokumen)
-        result.log.validasi_entitas = (Match.COCOK if same else Match.TIDAK_COCOK).value
+    _use_entity(result, check.entitas_dokumen, check.entitas_cocok)
     local_flags =(FLAG_NONSTANDARD, FLAG_UNPARSED, FLAG_FILENAME_MISMATCH)
     result.flags = [f for f in result.flags if f not in local_flags] + ([] if check.nama else [FLAG_UNPARSED])
     result.log.alasan = [r for r in result.log.alasan if r not in _PATTERN_REASONS]
@@ -1244,46 +1314,173 @@ def _check_vendor(result: FileResult, pages: _PagesRead) -> Level | None:
 
 
 def _signature_crop(
-    result: FileResult, extractor: Extractor, image: np.ndarray, roi: tuple[float, float, float, float], number: int
+    result: FileResult,
+    extractor: Extractor,
+    image: np.ndarray,
+    roi: tuple[float, float, float, float],
+    number: int,
+    side: _Side = _EMPLOYEE,
 ) -> SignatureStatus | None:
     """The extractor's look at the signature area, a little wider and taller than the ROI so a large signature fits;
     never the page. Returns the status it decides (see `_signature`), or None to keep the local one."""
-    x0, top, x1, bottom = roi
-    width, height = x1 - x0, bottom - top
-    box = (max(0.0, x0 - 0.1 * width), max(0.0, top - 0.3 * height), min(1.0, x1 + 0.1 * width), min(1.0, bottom + 0.05 * height))
-    result.log.komponen_halaman.setdefault(number, []).append(f"{extractor.name}:potongan_ttd")
+    result.log.komponen_halaman.setdefault(number, []).append(f"{extractor.name}:potongan_{side.call}")
     try:
-        answer = extractor.read_image(ImageTask.SIGNATURE, _png(image, box))
+        answer = extractor.read_image(side.task, _png(image, _crop_box(roi)))
     except ExtractorError as exc:
-        _count_call(result, extractor, "ttd", exc.usage)
+        _count_call(result, extractor, side.call, exc.usage)
         _add_reason(result, f"{REASON_EXTRACTOR_ERROR}:{exc.kind}")
         return None
-    _count_call(result, extractor, "ttd", answer.usage)
-    if result.log.tanda_tangan is not None:
-        result.log.tanda_tangan.llm, result.log.tanda_tangan.llm_conf = answer.status, round(answer.confidence, 3)
+    _count_call(result, extractor, side.call, answer.usage)
+    look: SignatureLog | None = getattr(result.log, side.log)
+    if look is not None:
+        look.llm, look.llm_conf = answer.status, round(answer.confidence, 3)
+    status: SignatureStatus | None = getattr(result, side.status)
     signed = answer.status == "signed" and answer.confidence >= LLM_SIGNED_CONF
     unsigned = answer.status == "unsigned" and answer.confidence >= LLM_UNSIGNED_CONF
-    if result.status_ttd is SignatureStatus.UNCERTAIN:
+    if status is SignatureStatus.UNCERTAIN:
         return SignatureStatus.SIGNED if signed else SignatureStatus.UNSIGNED if unsigned else None
-    if result.status_ttd is SignatureStatus.SIGNED:
+    if status is SignatureStatus.SIGNED:
         # A wrong "signed" lets an unsigned contract through, so any "unsigned" sends it to a person, however unsure.
         return SignatureStatus.UNCERTAIN if answer.status == "unsigned" else None
-    return SignatureStatus.UNCERTAIN if signed else None  # read unsigned locally: two readers disagree
+    differs = answer.status == "signed" and answer.confidence >= LLM_SIGNED_DIFFERS_CONF
+    return SignatureStatus.UNCERTAIN if differs else None  # read unsigned locally: two readers disagree
 
 
-def _agreement_settles(result: FileResult) -> bool:
+def _crop_box(roi: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """The signature area a crop shows (page fractions): the ROI a little wider and taller, so a large signature fits.
+    The extractor's crop and the signature CNN's are the same box; the CNN was trained on crops cut this way."""
+    x0, top, x1, bottom = roi
+    width, height = x1 - x0, bottom - top
+    return max(0.0, x0 - 0.1 * width), max(0.0, top - 0.3 * height), min(1.0, x1 + 0.1 * width), min(1.0, bottom + 0.05 * height)
+
+
+def _colour_crop(images: _SignatureImages, roi: tuple[float, float, float, float]) -> np.ndarray:
+    """The crop box of the colour page, straightened as the grey page was, cut as `_png` cuts it."""
+    assert images.colour is not None
+    height, width = images.colour.shape[:2]
+    x0, top, x1, bottom = _crop_box(roi)
+    row0, col0 = int(top * height), int(x0 * width)
+    row1, col1 = max(row0 + 1, round(bottom * height)), max(col0 + 1, round(x1 * width))
+    return np.ascontiguousarray(deskew_region(images.colour, images.angle, col0, row0, col1, row1))
+
+
+def _cnn_guess(
+    result: FileResult, cnn: _Cnn | None, images: _SignatureImages, found: SignatureResult, side: _Side
+) -> tuple[float, tuple[float, float, float, float]] | None:
+    """The signature CNN's chance the signing space is signed, and the area it read, written to the side's log with
+    the local check's own status whenever it runs; None when it is off or failed. Runs on this machine only.
+
+    In CNN-first mode the detector offers every area the layout gives (`found.areas`, owner 2026-12-11): the CNN reads
+    each and the most signature-like one counts, since the signature is in one of them. Sure signed there is signed;
+    every area sure empty is unsigned; anything else is unsure, and that area is the one the extractor's crop shows."""
+    look: SignatureLog | None = getattr(result.log, side.log)
+    areas = found.areas or ((found.roi,) if found.roi is not None else ())
+    if cnn is None or look is None or not found.anchor_found or not areas or images.colour is None:
+        return None
+    try:
+        guesses = [cnn.model.guess(_colour_crop(images, area)) for area in areas]
+    except Exception as exc:  # a failure leaves the local reading to decide, as with the CNN off
+        log.warning("signature model failed: %s", type(exc).__name__)
+        return None
+    best = max(range(len(guesses)), key=lambda i: guesses[i].signed)
+    look.cnn, look.cnn_warna, look.lokal = round(guesses[best].signed, 4), guesses[best].colour, found.status.value
+    if len(guesses) > 1:
+        look.cnn_area = [round(g.signed, 4) for g in guesses]
+        look.roi = tuple(round(v, 4) for v in areas[best])  # type: ignore[assignment]
+    return guesses[best].signed, areas[best]
+
+
+def _cnn_sure(chosen: SignatureModelSettings, signed: float) -> SignatureStatus | None:
+    """The status the CNN is sure of: `signed_at` or more, `unsigned_at` or less; None between."""
+    if signed >= chosen.signed_at:
+        return SignatureStatus.SIGNED
+    if signed <= chosen.unsigned_at:
+        return SignatureStatus.UNSIGNED
+    return None
+
+
+def _cnn_decides(
+    result: FileResult,
+    found: SignatureResult,
+    images: _SignatureImages,
+    number: int,
+    extractor: Extractor | None,
+    side: _Side,
+    cnn: _Cnn,
+    signed: float | None,
+) -> Level:
+    """CNN-first mode (owner 2026-12-10): the CNN decides the signing space; the local ink check's verdict plays no
+    part (owner 2026-12-11), it is only logged (`lokal`).
+
+    Sure of itself, the CNN decides. Not sure, or unable to run (`signed` None: no colour crop, or the model failed), it
+    sends the crop to the extractor when there is one, else leaves the signature undecided (yellow). Only called with a
+    signing space found; a signed signature field (`SOURCE_DIGITAL`) never comes here and stays signed whatever the CNN
+    sees, since it can be invisible on the page."""
+    uncertain, not_clear = side.prefix + REASON_SIGNATURE_UNCERTAIN, side.prefix + REASON_SIGNATURE_NOT_CLEAR
+    result.log.alasan = [r for r in result.log.alasan if r not in (uncertain, not_clear)]  # the ink rules don't decide
+    sure = _cnn_sure(cnn.settings, signed) if signed is not None else None
+    if sure is not None:
+        setattr(result, side.status, sure)
+        result.confidence[side.key] = round(signed if sure is SignatureStatus.SIGNED else 1 - signed, 4)
+        _add_reason(result, side.prefix + REASON_SIGNATURE_BY_CNN)
+        return Level.GREEN
+    setattr(result, side.status, SignatureStatus.UNCERTAIN)
+    result.confidence[side.key] = 0.5
+    doubt = side.prefix + (REASON_SIGNATURE_CNN_UNSURE if signed is not None else REASON_SIGNATURE_UNCERTAIN)
+    _add_reason(result, doubt)
+    if extractor is None or found.roi is None:
+        return Level.YELLOW
+    decided = _signature_crop(result, extractor, images.plain, found.roi, number, side)
+    if decided is None:
+        return Level.YELLOW
+    setattr(result, side.status, decided)
+    result.log.alasan = [r for r in result.log.alasan if r != doubt]
+    _add_reason(result, side.prefix + REASON_SIGNATURE_FROM_LLM)
+    look: SignatureLog | None = getattr(result.log, side.log)
+    if look is not None and look.llm_conf is not None:
+        result.confidence[side.key] = look.llm_conf
+    return Level.GREEN
+
+
+def _agreement_settles(result: FileResult, side: _Side = _EMPLOYEE) -> bool:
     """A local signed or unsigned the ink check called not clear (`REASON_SIGNATURE_NOT_CLEAR`) turns sure when the
     extractor's look at the crop said the same at `LLM_AGREE_CONF` or more (`REASON_SIGNATURE_LLM_AGREES`). Returns
     whether it did; anything else leaves the result as it was."""
-    look = result.log.tanda_tangan
-    if REASON_SIGNATURE_NOT_CLEAR not in result.log.alasan or look is None or look.llm_conf is None:
+    look: SignatureLog | None = getattr(result.log, side.log)
+    not_clear = side.prefix + REASON_SIGNATURE_NOT_CLEAR
+    if not_clear not in result.log.alasan or look is None or look.llm_conf is None:
         return False
-    if look.llm not in ("signed", "unsigned") or look.llm != result.status_ttd.value or look.llm_conf < LLM_AGREE_CONF:
+    status: SignatureStatus | None = getattr(result, side.status)
+    if look.llm not in ("signed", "unsigned") or status is None or look.llm != status.value or look.llm_conf < LLM_AGREE_CONF:
         return False
-    result.log.alasan = [r for r in result.log.alasan if r != REASON_SIGNATURE_NOT_CLEAR]
-    _add_reason(result, REASON_SIGNATURE_LLM_AGREES)
-    result.confidence["ttd"] = look.llm_conf
+    result.log.alasan = [r for r in result.log.alasan if r != not_clear]
+    _add_reason(result, side.prefix + REASON_SIGNATURE_LLM_AGREES)
+    result.confidence[side.key] = look.llm_conf
     return True
+
+
+def _signature_images(data: bytes, doc: DocumentRead, pages: _PagesRead, number: int, ocr: OcrRunner | None) -> _SignatureImages:
+    """A page rendered for the signature checks, once per file: the signature page, which both parties sign on, or an
+    earlier one the vendor's signature is looked for on."""
+    if number in pages.signature_images:
+        return pages.signature_images[number]
+    native = doc.kinds[number] is PageKind.NATIVE
+    dpi = SIGNATURE_DPI if native or ocr is None else ocr.read_dpi
+    with PageRenderer(data, pages.turns) as renderer:  # a turned photo is read upright, as OCR read it
+        image = renderer.render_gray(number, dpi)
+        colour = renderer.render_rgb(number, dpi)
+    stamps, whiten = find_meterai(colour, image)
+    angle = 0.0
+    if not native:
+        image, angle = straighten(image)  # the same transform OCR saw, so its word boxes line up with these pixels
+        whiten = deskew((~whiten).astype(np.uint8) * 255, angle) < 128  # white border = nothing to whiten
+    plain = image  # a signature across the meterai is still a signature to the extractor
+    image = np.where(whiten, np.uint8(255), image)
+    height, width = colour.shape[:2]
+    meterai = [Box(x0 / width, y0 / height, x1 / width, y1 / height) for x0, y0, x1, y1 in stamps]
+    images = _SignatureImages(native, image, plain, meterai, read_page_objects(data, number), colour, angle)
+    pages.signature_images[number] = images
+    return images
 
 
 def _signature(
@@ -1294,10 +1491,11 @@ def _signature(
     parsed: ParsedFilename,
     ocr: OcrRunner | None,
     extractor: Extractor | None = None,
+    cnn: _Cnn | None = None,
 ) -> Level:
-    """Tahap 4, local first. With `extractor` (the website's flow), a crop of the signature area goes to it for every
-    scan and photo, when the local check is unsure, and when a text-layer PDF reads unsigned (an e-signature can look
-    like no ink). Sure enough, it decides an unsure status. When it disagrees with a local signed or unsigned, the
+    """Tahap 4, local first. With `extractor` (the website's flow), a crop of the signature area goes to it only when the
+    local check is unsure: undecided, not clear on a scan or photo, or unsigned on a text-layer PDF (an e-signature can
+    look like no ink). Sure enough, it decides an unsure status. When it disagrees with a local signed or unsigned, the
     status becomes uncertain; when it agrees or is unsure itself, the local status stays, and an agreement sure enough
     also settles a local status the ink check called not clear (`_agreement_settles`)."""
     page = pages.p_ttd_page
@@ -1308,63 +1506,193 @@ def _signature(
             _add_reason(result, REASON_SIGNATURE_PAGE_UNREADABLE)
         return Level.RED
 
-    native = doc.kinds[number] is PageKind.NATIVE
-    dpi = SIGNATURE_DPI if native or ocr is None else ocr.read_dpi
-    with PageRenderer(data, pages.turns) as renderer:  # a turned photo is read upright, as OCR read it
-        image = renderer.render_gray(number, dpi)
-        colour = renderer.render_rgb(number, dpi)
-    stamps, whiten = find_meterai(colour, image)
-    if not native:
-        image, angle = straighten(image)  # the same transform OCR saw, so its word boxes line up with these pixels
-        whiten = deskew((~whiten).astype(np.uint8) * 255, angle) < 128  # white border = nothing to whiten
-    plain = image  # a signature across the meterai is still a signature to the extractor
-    image = np.where(whiten, np.uint8(255), image)
-    height, width = colour.shape[:2]
-    meterai = [Box(x0 / width, y0 / height, x1 / width, y1 / height) for x0, y0, x1, y1 in stamps]
+    images = _signature_images(data, doc, pages, number, ocr)
+    dpi = SIGNATURE_DPI if images.native or ocr is None else ocr.read_dpi
     result.log.komponen_halaman.setdefault(number, []).append(f"signature@{dpi}dpi")
 
-    # The verified extracted name anchors the ROI; a standard filename's name is the fallback.
-    name = result.nama_karyawan or (None if FLAG_NONSTANDARD in parsed.flags else parsed.name) or None
     labels = employee_labels(PAGE_SEPARATOR.join(p.text for p in pages.p_id_pages))
-    found = detect_signature(page, native, image, read_page_objects(data, number), name, labels, meterai)
+    found = detect_signature(
+        page, images.native, images.image, images.objects, _employee_name(result, parsed), labels, images.meterai,
+        ink_free=_ink_free(cnn),
+    )
+    return _judge_side(result, found, images, number, extractor, _EMPLOYEE, cnn)
 
-    result.status_ttd = found.status
-    result.confidence["ttd"] = found.confidence
-    result.log.tanda_tangan = SignatureLog(
-        sumber=found.source,
-        jangkar=found.anchor,
-        roi=tuple(round(v, 4) for v in found.roi) if found.roi else None,  # type: ignore[arg-type]
-        rasio_tinta=round(found.features.ink_ratio, 4) if found.features else None,
-        komponen_tertinggi=round(found.features.tallest, 2) if found.features else None,
-        anotasi_di_luar_roi=found.annotations_outside_roi,
-        kandidat_roi=found.candidates,
-        meterai=found.meterai,
+
+def _ink_free(cnn: _Cnn | None) -> bool:
+    """CNN-first mode: the ink check neither decides a signature nor chooses its area (owner 2026-12-11)."""
+    return cnn is not None and cnn.settings.mode == "first"
+
+
+def _employee_name(result: FileResult, parsed: ParsedFilename) -> str | None:
+    """The name the employee signs above: the verified extracted name, else a standard filename's name."""
+    return result.nama_karyawan or (None if FLAG_NONSTANDARD in parsed.flags else parsed.name) or None
+
+
+def _vendor_signature(
+    data: bytes,
+    doc: DocumentRead,
+    result: FileResult,
+    pages: _PagesRead,
+    parsed: ParsedFilename,
+    ocr: OcrRunner | None,
+    extractor: Extractor | None = None,
+    cnn: _Cnn | None = None,
+) -> Level:
+    """The vendor's signature (owner 2026-12-08), read as the employee's is: above the printed name of the person who
+    signs for the vendor, which Claude read in the 'claude_page' mode (`_keep_signer`), else by the vendor's label or
+    heading, its folder's or document's company name among them (`detect_vendor_signature`), with the same crop to the extractor when unsure. A signer whose name is the employee's
+    is a misreading and is dropped, so the employee's signature is never read as the vendor's. It is read on the
+    signature page, or on an earlier one when the signature page holds no vendor block (`_vendor_page`).
+
+    Its level is returned for the caller to keep apart: the auto/review decision is not changed by it yet."""
+    page, number = pages.p_ttd_page, result.log.p_ttd
+    if page is None or number is None:
+        result.status_ttd_vendor = SignatureStatus.UNCERTAIN  # the employee's check already gave the page's reason
+        return Level.RED
+    images = _signature_images(data, doc, pages, number, ocr)
+    signer = result._penandatangan_vendor
+    employee = normalize_name(result.nama_karyawan or "").split()
+    if signer and employee and same_name(normalize_name(signer).split(), employee):
+        signer = None
+    labels = employee_labels(PAGE_SEPARATOR.join(p.text for p in pages.p_id_pages))
+    company = (result.vendor, result.vendor_dokumen)
+    found = detect_vendor_signature(
+        page, images.native, images.image, images.objects, signer, labels, images.meterai, company, _ink_free(cnn)
     )
     if not found.anchor_found:
-        _add_reason(result, REASON_SIGNATURE_ANCHOR_NOT_FOUND)
+        earlier = _vendor_page(
+            data, doc, result, pages, ocr, signer, labels, _employee_name(result, parsed), _ink_free(cnn)
+        )
+        if earlier is not None:
+            number, images, found = earlier
+            dpi = SIGNATURE_DPI if images.native or ocr is None else ocr.read_dpi
+            result.log.komponen_halaman.setdefault(number, []).append(f"signature_vendor@{dpi}dpi")
+    result.log.p_ttd_vendor = number
+    return _judge_side(result, found, images, number, extractor, _VENDOR, cnn)
+
+
+def _vendor_page(
+    data: bytes,
+    doc: DocumentRead,
+    result: FileResult,
+    pages: _PagesRead,
+    ocr: OcrRunner | None,
+    signer: str | None,
+    labels: tuple[str, ...],
+    employee: str | None,
+    ink_free: bool = False,
+) -> tuple[int, _SignatureImages, SignatureResult] | None:
+    """An earlier page with the vendor's signature block, for a signature page that holds none (2026-12-08: a scanned
+    contract both parties sign on page 6 of 8 ends with a statement only the employee signs, and the signature page
+    search stops at that last page). Of the pages before the signature page (native ones from their text layer, scanned
+    ones by OCR from the signature page backward, at most EXTRA_SIGNATURE_SCANS of them), the best-scoring signature
+    page that shows the vendor's signer name or heading in its signing block, scored as in the page selection with the
+    employee's name (`employee`), the later on a tie: an attachment both names are printed on scores below the page both
+    parties sign the contract on (run 38: such a page 7 was taken over page 6 when the first page found won). None when
+    there is no such page."""
+    if not result.log.p_id or result.log.p_ttd is None or result.log.p_ttd <= max(result.log.p_id) + 1:
+        return None
+    name = normalize_name(employee or "")
+    with closing(_middle_pages(data, doc, result, pages, ocr, EXTRA_SIGNATURE_SCANS, backward=True)) as middle:
+        scored = [(score_page(page, name).signature, page) for page in middle]
+    for score, page in sorted(scored, key=lambda item: (item[0], item[1].number), reverse=True):
+        if score < SIGNATURE_THRESHOLD:
+            break  # a body page that names PIHAK PERTAMA is not where anyone signs
+        images = _signature_images(data, doc, pages, page.number, ocr)
+        company = (result.vendor, result.vendor_dokumen)
+        found = detect_vendor_signature(
+            page, images.native, images.image, images.objects, signer, labels, images.meterai, company, ink_free
+        )
+        if found.anchor_found:
+            return page.number, images, found
+    return None
+
+
+def _judge_side(
+    result: FileResult,
+    found: SignatureResult,
+    images: _SignatureImages,
+    number: int,
+    extractor: Extractor | None,
+    side: _Side,
+    cnn: _Cnn | None = None,
+) -> Level:
+    """One party's local verdict onto the result, then the signature CNN's look when it is on (`_cnn_guess`), then the
+    extractor's look at a crop of its area when the website's flow sends one (see `_signature`).
+
+    In CNN-first mode the CNN decides instead of the local verdict (`_cnn_decides`), except for a signed signature field.
+
+    In assist mode the CNN settles a local reading that is not sure when it is sure itself, before any crop would go to
+    the extractor: it decides one that is undecided, and confirms one it agrees with (not clear, or unsigned on a
+    text-layer page). Unlike the extractor's crop, which costs a call and so goes only for what is unsure (see below),
+    it also confirms a text-layer page's signed reading that is not clear. It never overrules a local signed or
+    unsigned: when it disagrees, the extractor's crop goes as before, or without the extractor the local level stays."""
+    setattr(result, side.status, found.status)
+    result.confidence[side.key] = found.confidence
+    setattr(
+        result.log,
+        side.log,
+        SignatureLog(
+            sumber=found.source,
+            jangkar=found.anchor,
+            roi=tuple(round(v, 4) for v in found.roi) if found.roi else None,  # type: ignore[arg-type]
+            rasio_tinta=round(found.features.ink_ratio, 4) if found.features else None,
+            komponen_tertinggi=round(found.features.tallest, 2) if found.features else None,
+            anotasi_di_luar_roi=found.annotations_outside_roi,
+            kandidat_roi=found.candidates,
+            meterai=found.meterai,
+        ),
+    )
+    uncertain, not_clear = side.prefix + REASON_SIGNATURE_UNCERTAIN, side.prefix + REASON_SIGNATURE_NOT_CLEAR
+    if not found.anchor_found:
+        _add_reason(result, side.prefix + REASON_SIGNATURE_ANCHOR_NOT_FOUND)
     elif found.status is SignatureStatus.UNCERTAIN:
-        _add_reason(result, REASON_SIGNATURE_UNCERTAIN)
+        _add_reason(result, uncertain)
     elif not found.clear_margin:
-        _add_reason(result, REASON_SIGNATURE_NOT_CLEAR)
+        _add_reason(result, not_clear)
     level = signature_level(found.status, found.anchor_found, found.clear_margin)
 
-    # A native page that reads signed has a drawn signature on it, and the ink check agreed; scans and photos carry
-    # dither, meterai patterns and faint strokes the ink check can misjudge either way.
-    unsure = found.status is SignatureStatus.UNCERTAIN or (native and found.status is SignatureStatus.UNSIGNED)
-    if extractor is None or not found.anchor_found or found.roi is None or not (unsure or not native):
+    # The crop goes only when the local reading is unsure (owner 2026-12-09): undecided, or not clear for a scan or photo,
+    # or unsigned on a native page, where an e-signature can look like no ink (a native page that reads signed has a drawn
+    # signature on it, and the ink check agreed). Sending every scan's and photo's crop as before cost 962 calls on the
+    # 973 synthetic scans and photos (2026-12-08 run), 497 of them on a clear local reading: Claude changed nothing in 496,
+    # and the other was a signed contract read clearly unsigned (a wrong NO, now green). About 8 s and 2,900 tokens each.
+    native = images.native
+    if native:
+        unsure = found.status in (SignatureStatus.UNCERTAIN, SignatureStatus.UNSIGNED)
+    else:
+        unsure = found.status is SignatureStatus.UNCERTAIN or not found.clear_margin
+    guess = _cnn_guess(result, cnn, images, found, side)
+    signed = guess[0] if guess is not None else None
+    if cnn is not None and cnn.settings.mode == "first" and found.anchor_found and found.source != SOURCE_DIGITAL:
+        read = replace(found, roi=guess[1]) if guess is not None else found  # the crop shows the area the CNN read
+        return _cnn_decides(result, read, images, number, extractor, side, cnn, signed)
+    guessed = _cnn_sure(cnn.settings, signed) if signed is not None and cnn is not None and cnn.settings.mode == "assist" else None
+    settles = unsure or not found.clear_margin
+    if guessed is not None and settles and found.status in (SignatureStatus.UNCERTAIN, guessed):
+        undecided = found.status is SignatureStatus.UNCERTAIN
+        setattr(result, side.status, guessed)
+        result.log.alasan = [r for r in result.log.alasan if r not in (uncertain, not_clear)]
+        _add_reason(result, side.prefix + (REASON_SIGNATURE_FROM_CNN if undecided else REASON_SIGNATURE_CNN_AGREES))
+        seen: SignatureLog | None = getattr(result.log, side.log)
+        if seen is not None and seen.cnn is not None:
+            result.confidence[side.key] = seen.cnn if guessed is SignatureStatus.SIGNED else round(1 - seen.cnn, 4)
+        return Level.GREEN
+    if extractor is None or not found.anchor_found or found.roi is None or not unsure:
         return level
-    decided = _signature_crop(result, extractor, plain, found.roi, number)
+    decided = _signature_crop(result, extractor, images.plain, found.roi, number, side)
     if decided is None:
-        return Level.GREEN if _agreement_settles(result) else level
-    result.status_ttd = decided
-    result.log.alasan = [r for r in result.log.alasan if r not in (REASON_SIGNATURE_UNCERTAIN, REASON_SIGNATURE_NOT_CLEAR)]
+        return Level.GREEN if _agreement_settles(result, side) else level
+    setattr(result, side.status, decided)
+    result.log.alasan = [r for r in result.log.alasan if r not in (uncertain, not_clear)]
     if decided is SignatureStatus.UNCERTAIN:
         sees_none = found.status is SignatureStatus.SIGNED
-        _add_reason(result, REASON_SIGNATURE_LLM_SEES_NONE if sees_none else REASON_SIGNATURE_LLM_DIFFERS)
+        _add_reason(result, side.prefix + (REASON_SIGNATURE_LLM_SEES_NONE if sees_none else REASON_SIGNATURE_LLM_DIFFERS))
         return Level.YELLOW
-    _add_reason(result, REASON_SIGNATURE_FROM_LLM)
-    if result.log.tanda_tangan is not None and result.log.tanda_tangan.llm_conf is not None:
-        result.confidence["ttd"] = result.log.tanda_tangan.llm_conf
+    _add_reason(result, side.prefix + REASON_SIGNATURE_FROM_LLM)
+    look: SignatureLog | None = getattr(result.log, side.log)
+    if look is not None and look.llm_conf is not None:
+        result.confidence[side.key] = look.llm_conf
     return Level.GREEN
 
 
@@ -1386,18 +1714,22 @@ def process_file(
     ocr: OcrRunner | None = None,
     extractor: Extractor | None = None,
     vendor: str | None = None,
-    page_image: bool = False,
 ) -> FileResult:
     """`ocr=None` means local OCR is not available; scan and hybrid pages are then flagged, not guessed.
     `extractor=None` means no text leaves the machine; extraction then counts as red. `vendor` is the vendor folder
-    the file sits in (`root/<vendor>/...`), checked against the document; None skips that check. `page_image`: see
-    `process_bytes`."""
+    the file sits in (`root/<vendor>/...`), checked against the document; None skips that check.
+
+    With `settings.extractor.assist` (the website's flow) and an extractor, Claude reads the name, period and title from
+    the identity page image with the NIK blacked out, a native identity page from its masked text layer; the masked
+    text goes instead only when the image cannot be sent or read. The OCR mode, where Claude was only sent the masked
+    text of what the patterns left unsure, was removed 2026-12-10 (owner). Without `assist` (the CLI), an enabled
+    extractor gets the masked text of every file."""
 
     def load() -> bytes:
         validate_pdf_file(path, _max_bytes(settings))
         return path.read_bytes()
 
-    return _process(path.name, load, settings, ocr, extractor, vendor, page_image)
+    return _process(path.name, load, settings, ocr, extractor, vendor)
 
 
 def process_bytes(
@@ -1407,17 +1739,15 @@ def process_bytes(
     ocr: OcrRunner | None = None,
     extractor: Extractor | None = None,
     vendor: str | None = None,
-    page_image: bool = False,
 ) -> FileResult:
     """`process_file` for a PDF already in memory, such as one streamed from SharePoint; it is never written to
-    disk. `filename` is only used for the filename checks and the result, never opened. `page_image` is the website's
-    'claude_page' mode: Claude reads the name, period and title from the identity page image, NIK blacked out."""
+    disk. `filename` is only used for the filename checks and the result, never opened."""
 
     def load() -> bytes:
         validate_pdf_bytes(data, filename, _max_bytes(settings))
         return data
 
-    return _process(filename, load, settings, ocr, extractor, vendor, page_image)
+    return _process(filename, load, settings, ocr, extractor, vendor)
 
 
 def _max_bytes(settings: Settings) -> int:
@@ -1431,7 +1761,6 @@ def _process(
     ocr: OcrRunner | None,
     extractor: Extractor | None,
     vendor: str | None = None,
-    page_image: bool = False,
 ) -> FileResult:
     result = FileResult(file=filename, vendor=" ".join((vendor or "").split()) or None)
     fid = file_id(filename)
@@ -1456,8 +1785,8 @@ def _process(
         if doc.issues:
             levels[COMPONENT_FORMAT] = Level.YELLOW  # read by OCR, but a person checks every non-standard file
         assist = settings.extractor.assist
-        claude_reads = page_image and assist and extractor is not None  # Claude reads period, title, file name
-        _read_past_identity(data, doc, result, parsed, pages, ocr, entity=claude_reads)
+        claude_reads = assist and extractor is not None  # Claude reads the identity page, period, title, file name
+        _read_past_identity(data, doc, result, parsed, pages, ocr)
         payload = _prepare_extraction(result, pages.p_id_pages, settings.extractor.max_chars_per_page, pages.extra)
         if not claude_reads:
             _second_period(data, result, parsed, pages, ocr)
@@ -1468,11 +1797,9 @@ def _process(
         native_identity = _text_layer_identity(pages.p_id_pages)
         context = None
         if claude_reads:
-            context = _file_context(filename, result.vendor, _entity_text(pages, native_identity, settings.extractor.max_chars_per_page))
-            if context is not None and context.entity_page and pages.entity is not None:
-                result.log.komponen_halaman.setdefault(pages.entity.number, []).append(f"{extractor.name}:entitas")
+            context = _file_context(filename, result.vendor)
         read = None
-        if page_image and assist and native_identity:
+        if claude_reads and native_identity:
             # A native identity page goes as its masked text layer, not an image (owner 2026-11-18): the text is exact,
             # and Claude reads the name, period, title and employer from it for every file, as the CLI's extractor
             # mode does, its answer checked against that text.
@@ -1482,20 +1809,26 @@ def _process(
             )
             if result.log.pembaca is Reader.LLM:
                 _add_reason(result, REASON_IDENTITY_TEXT)
-        elif page_image and assist:
+        elif claude_reads:
             read = _read_identity_image(data, result, pages, parsed, extractor, ocr, context)
-        if read is None:  # the OCR mode, or the page image could not be read
+        if read is None:  # Claude off, the CLI's text mode, or the page image could not be sent or read
             read = _extract(
                 result, payload, pages.p_id_trusted, parsed, extractor, pages.p_id_pages, assist, pages.p_ttd_page,
                 pages.second,
             )
         levels.update(read)
-        if assist:  # crops go to the extractor in the website's flow only; the CLI's extractor mode sends text alone
-            levels[COMPONENT_NIK] = _read_nik_crop(data, result, pages, extractor, ocr, levels[COMPONENT_NIK])
+        if claude_reads and extractor is not None and result.log.validasi_nama_file.get(FILENAME_FROM_KEY) == FILENAME_FROM_LLM:
+            _entity_past_identity(
+                data, doc, result, pages, ocr, extractor, filename, settings.extractor.max_chars_per_page
+            )
+        # The NIK is read locally only (owner 2026-12-11): an unsure local reading stays for a person to check; no crop
+        # of the NIK line goes to the extractor (until then it did, as `nik_from_llm` / `nik_llm_differs`).
         vendor_level = None if COMPONENT_VENDOR in read else _check_vendor(result, pages)
         if vendor_level is not None:
             levels[COMPONENT_VENDOR] = vendor_level
-        levels["signature"] = _signature(data, doc, result, pages, parsed, ocr, extractor if assist else None)
+        cnn = _signature_cnn(settings)
+        levels["signature"] = _signature(data, doc, result, pages, parsed, ocr, extractor if assist else None, cnn)
+        _vendor_signature(data, doc, result, pages, parsed, ocr, extractor if assist else None, cnn)
         _confirm_page_selection(result, levels)
 
         result.keputusan, extra_flags = decide(levels)

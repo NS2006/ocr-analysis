@@ -193,6 +193,10 @@
             <dd>
               {row.detail.signaturePage ?? t().check.notFound}{row.detail.signatureSource ? t().check.from(row.detail.signatureSource) : ''}
             </dd>
+            {#if row.detail.vendorSignaturePage != null && row.detail.vendorSignaturePage !== row.detail.signaturePage}
+              <dt>{t().check.vendorSignaturePage}</dt>
+              <dd>{row.detail.vendorSignaturePage}</dd>
+            {/if}
             <dt>{t().check.pageKinds}</dt>
             <dd>
               {#each pages as [n, kind], i (n)}{i ? ', ' : ''}{t().check.page(n)} {pageKindLabel(kind)}{:else}—{/each}

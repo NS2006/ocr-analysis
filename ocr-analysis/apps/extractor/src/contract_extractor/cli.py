@@ -8,7 +8,7 @@ import logging
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
 import typer
 from pydantic import ValidationError
@@ -21,10 +21,28 @@ from contract_extractor.extractor_method.llm.base import ExtractorUnavailable
 from contract_extractor.extractor_method.llm.factory import build_extractor
 from contract_extractor.document.ocr.engine import OcrUnavailable, build_runner
 from contract_extractor.pipeline import process_path
+from contract_extractor.signature.model import SignatureModelUnavailable, load_signature_model
 from contract_extractor.output.workbook import WorkbookSpec, build_workbook
 from contract_extractor.worker import serve, write_message
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
+
+SignatureModelMode = Literal["off", "shadow", "assist", "first"]
+
+
+def _check_signature_model(settings: Settings) -> None:
+    """Load the signature CNN once on start when it is on, so a missing model file stops the run before any file is
+    read instead of failing every file. Raises SignatureModelUnavailable."""
+    chosen = settings.signature_model
+    if chosen.mode != "off":
+        load_signature_model(chosen.model_path, chosen.threads)
+
+
+def _mode(value: str) -> SignatureModelMode:
+    chosen = value.strip().lower()
+    if chosen not in ("off", "shadow", "assist", "first"):
+        raise ValueError("--signature-model must be off, shadow, assist or first")
+    return chosen  # type: ignore[return-value]
 
 
 @app.callback()
@@ -53,16 +71,26 @@ def run(
             help="Folder pertama di bawah input adalah vendor (<vendor>/<masa kontrak>/<pdf>), dicocokkan dengan dokumen",
         ),
     ] = False,
+    signature_model: Annotated[
+        Optional[str],
+        typer.Option(
+            "--signature-model",
+            help="Timpa signature_model.mode: off, shadow (dicatat saja), assist (memastikan yang ragu) atau first (model memutuskan)",
+        ),
+    ] = None,
 ) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = load_settings(config)
     out_dir = out or settings.output.dir.resolve()
     try:
+        if signature_model is not None:
+            settings.signature_model = settings.signature_model.model_copy(update={"mode": _mode(signature_model)})
+        _check_signature_model(settings)
         # Local OCR is part of the product; refuse to run degraded rather than silently skip scans.
         ocr = build_runner(settings)
         # An enabled extractor that cannot run would send every file to review; stop before reading any file.
         extractor = build_extractor(settings)
-    except (OcrUnavailable, ExtractorUnavailable) as exc:
+    except (OcrUnavailable, ExtractorUnavailable, SignatureModelUnavailable, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
     if extractor is None:
@@ -142,6 +170,13 @@ def serve_stdio(
         Optional[OcrEngine],
         typer.Option("--primary", help="Timpa ocr.primary: mesin OCR yang membaca semua halaman (website: env OCR_PRIMARY)"),
     ] = None,
+    signature_model: Annotated[
+        Optional[str],
+        typer.Option(
+            "--signature-model",
+            help="Timpa signature_model.mode: off, shadow, assist atau first (website: env SIGNATURE_MODEL)",
+        ),
+    ] = None,
 ) -> None:
     """Worker untuk backend website: PDF masuk lewat stdin, hasil JSON keluar lewat stdout (protokol di worker.py)."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s", stream=sys.stderr)
@@ -156,8 +191,15 @@ def serve_stdio(
         settings.ocr.primary = primary
     try:
         _override_extractor(settings, claude, model, effort)
+        if signature_model is not None:
+            settings.signature_model = settings.signature_model.model_copy(update={"mode": _mode(signature_model)})
     except (ValidationError, ValueError) as exc:
         write_message(protocol, {"ready": False, "error": "config_invalid"})
+        raise typer.Exit(code=2) from exc
+    try:
+        _check_signature_model(settings)
+    except SignatureModelUnavailable as exc:
+        write_message(protocol, {"ready": False, "error": "signature_model_unavailable"})
         raise typer.Exit(code=2) from exc
     try:
         ocr = build_runner(settings)

@@ -9,6 +9,7 @@ from helpers import EMPLOYEE_NIK, llm_answer, signed_contract_pdf
 from test_identity_page import WEBSITE, PageReader, page_answer
 
 from contract_extractor import pipeline
+from contract_extractor.common.config import ExtractorSettings, Settings
 from contract_extractor.common.models import FileResult, FilenameRead, Level
 from contract_extractor.extractor_method.llm.base import FileContext, FilenameCheck
 from contract_extractor.extractor_method.llm.prompt import (
@@ -66,7 +67,7 @@ def as_scan(monkeypatch):
 
 
 def read(data: bytes, reader: PageReader, filename: str = VENDOR_FORMAT) -> FileResult:
-    return process_bytes(data, filename, WEBSITE, None, reader, FOLDER, page_image=True)
+    return process_bytes(data, filename, WEBSITE, None, reader, FOLDER)
 
 
 # The prompt and the call
@@ -182,7 +183,10 @@ def test_a_native_identity_page_sends_the_file_name_with_its_masked_text(contrac
     assert result.nama_file is not None and result.nama_file.nama == "Budi Santoso"
 
 
-def test_the_ocr_mode_never_sends_the_file_name(contract):
+def test_the_cli_text_mode_never_sends_the_file_name(contract):
+    # the website's OCR mode, which also sent text without the file name, was removed 2026-12-10; the CLI's text mode
+    # (an enabled extractor without `assist`) is the one text path left that never sends it
     reader = PageReader(text_answer=llm_answer())
-    process_bytes(contract, VENDOR_FORMAT, WEBSITE, None, reader, FOLDER, page_image=False)
-    assert all(context is None for context in reader.contexts)
+    cli = Settings(extractor=ExtractorSettings(enabled=True))
+    process_bytes(contract, VENDOR_FORMAT, cli, None, reader, FOLDER)
+    assert reader.texts and all(context is None for context in reader.contexts)

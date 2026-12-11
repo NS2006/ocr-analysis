@@ -5,12 +5,13 @@ Setiap pesan adalah satu baris JSON UTF-8 yang diakhiri newline:
 
     worker -> backend, sekali saat siap:  {"ready": true, "claude": <bool>}   atau  {"ready": false, "error": "<kode>"}
                                            "claude": extractor Claude ikut membaca (false: pola teks saja)
-    backend -> worker, per file:           {"id": 7, "filename": "<nama>.pdf", "size": 182344, "vendor": "<folder vendor>",
-                                            "mode": "ocr"}
-                                           lalu tepat `size` byte PDF; "vendor" boleh tidak ada atau null; "mode" "ocr"
-                                           (default) atau "claude_page" (Claude membaca nama, periode, dan jabatan
-                                           dari gambar halaman identitas dengan NIK ditutup, lihat identity_page.py;
-                                           NIK dan tanda tangan tetap dibaca lokal)
+    backend -> worker, per file:           {"id": 7, "filename": "<nama>.pdf", "size": 182344, "vendor": "<folder vendor>"}
+                                           lalu tepat `size` byte PDF; "vendor" boleh tidak ada atau null. Satu cara
+                                           baca (owner 2026-12-10, mode OCR dihapus): dengan Claude, Claude membaca
+                                           nama, periode, dan jabatan dari gambar halaman identitas dengan NIK ditutup
+                                           (identity_page.py), NIK dan tanda tangan tetap dibaca lokal; tanpa Claude
+                                           semuanya dibaca lokal. "mode" boleh dikirim hanya sebagai "claude_page";
+                                           mode lain (termasuk "ocr") ditolak sebagai header rusak
     worker -> backend, per file:           {"id": 7, "ok": true, "result": <FileResult>, "filename": <nama file terurai>}
                                            atau {"id": 7, "ok": false, "error": "<kode>"}
 
@@ -32,7 +33,8 @@ from contract_extractor.document.ocr.engine import OcrRunner
 from contract_extractor.pipeline import process_bytes
 from contract_extractor.extractor_method.pattern.filename import FLAG_UNPARSED, ParsedFilename, parse_filename
 
-MODE_OCR, MODE_CLAUDE_PAGE = "ocr", "claude_page"
+# The one read mode a header may still name; the OCR mode ("ocr") was removed 2026-12-10, the no-OCR trial before it.
+MODE_CLAUDE_PAGE = "claude_page"
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +74,7 @@ def _discard(stream: BinaryIO, size: int) -> bool:
     return True
 
 
-def _header(line: bytes) -> tuple[int, str, int, str | None, str] | None:
+def _header(line: bytes) -> tuple[int, str, int, str | None] | None:
     if len(line) > MAX_HEADER_BYTES or not line.endswith(b"\n"):
         return None
     try:
@@ -82,7 +84,7 @@ def _header(line: bytes) -> tuple[int, str, int, str | None, str] | None:
     if not isinstance(header, dict):
         return None
     request_id, filename, size = header.get("id"), header.get("filename"), header.get("size")
-    vendor, mode = header.get("vendor"), header.get("mode", MODE_OCR)
+    vendor, mode = header.get("vendor"), header.get("mode", MODE_CLAUDE_PAGE)
     if not isinstance(request_id, int) or isinstance(request_id, bool):
         return None
     if not isinstance(filename, str) or not 0 < len(filename) <= MAX_FILENAME_CHARS:
@@ -91,9 +93,9 @@ def _header(line: bytes) -> tuple[int, str, int, str | None, str] | None:
         return None
     if vendor is not None and (not isinstance(vendor, str) or len(vendor) > MAX_FILENAME_CHARS):
         return None
-    if mode not in (MODE_OCR, MODE_CLAUDE_PAGE):
+    if mode != MODE_CLAUDE_PAGE:
         return None
-    return request_id, filename, size, vendor, mode
+    return request_id, filename, size, vendor
 
 
 def parsed_filename_json(parsed: ParsedFilename) -> dict[str, Any]:
@@ -139,7 +141,7 @@ def serve(
             log.warning("worker stopped: unreadable request header")
             write_message(stdout, {"id": None, "ok": False, "error": ERROR_BAD_HEADER})
             return served
-        request_id, filename, size, vendor, mode = header
+        request_id, filename, size, vendor = header
         if size > max_bytes:
             if not _discard(stdin, size):
                 return served
@@ -149,7 +151,7 @@ def serve(
         if data is None:
             return served
         # never raises: failures become flags
-        result = process_bytes(data, filename, settings, ocr, extractor, vendor, mode == MODE_CLAUDE_PAGE)
+        result = process_bytes(data, filename, settings, ocr, extractor, vendor)
         del data
         write_message(
             stdout,

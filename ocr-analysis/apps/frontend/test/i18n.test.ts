@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { note } from '@contract-ocr/shared-types';
-import { callsLabel, claudeConsent, flowLabel, jobFlowLabel, modeLabel } from '../src/utils/claude.ts';
+import { callsLabel, flowLabel, jobFlowLabel, modeLabel, pageConsent } from '../src/utils/claude.ts';
 import { checkNote, displayValue, periodCell } from '../src/utils/fields.ts';
 import { formatCount, formatDate, formatDateTime, formatTokens, partialPeriod } from '../src/utils/format.ts';
 import { DEFAULT_LANG, type Lang, bindLang, isLang, lang, loadLang, saveLang, t } from '../src/utils/i18n.ts';
@@ -149,14 +149,15 @@ describe('switching the language', () => {
     expect(errorLabel('admin_only')).toBe('Only admins can open the Users page');
     expect(errorLabel('no_such_code')).toBe('no_such_code');
     expect(reasonLabel('extractor_error:timeout')).toBe('One Claude call failed; that part was read with the text patterns only');
-    expect([flowLabel('on'), modeLabel('claude_page'), modeLabel('full_page'), jobFlowLabel(true)]).toEqual([
-      'Text patterns + Claude',
+    expect([flowLabel('off'), modeLabel('claude_page'), modeLabel('full_page'), jobFlowLabel(true, 'ocr')]).toEqual([
+      'Text patterns',
       'Claude reads page',
       'Whole pages (old trial)',
       'helped by Claude',
     ]);
+    expect(flowLabel('on')).toContain('NIK blacked out');
     expect(callsLabel([{ kind: 'page', tokens: null }])).toBe('identity page (NIK blacked out)');
-    expect(claudeConsent('on', 1)).toStartWith('Of the 1 PDF,');
+    expect(pageConsent(1)).toStartWith('Of the 1 PDF,');
     expect(callsLabel([{ kind: 'nik', tokens: { input: 1000, cacheWrite: 10, cacheRead: 0, output: 1 } }])).toBe('NIK line crop (1,011 tokens)');
     expect(runState({ status: 'queued', queueAhead: 1 })).toBe('queued (1 run ahead)');
     expect(selectionLabel(1, 2)).toBe('1 folder and 2 PDFs');

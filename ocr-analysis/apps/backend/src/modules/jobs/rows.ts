@@ -112,8 +112,10 @@ const CALLS: Record<string, ClaudeCallKind> = {
   teks: 'text',
   nik: 'nik',
   ttd: 'signature',
+  ttd_vendor: 'signature', // the vendor's signature area
   halaman_identitas: 'page',
   halaman: 'pages',
+  entitas: 'entity', // a later page naming the client or work location
 };
 const SIGNATURE_LOOK = new Set(['signed', 'unsigned', 'unclear']);
 
@@ -207,11 +209,14 @@ export function toRow(result: ExtractorFileResult, filename: ParsedFilename, ven
       fromName && fromDocument ? fromName.start === fromDocument.start && fromName.end === fromDocument.end : null,
     signature: result.status_ttd,
     signatureByClaude: signatureByClaude(result),
+    // a worker from before 2026-12-08 sends no key: not read, as on rows saved before
+    ...(result.status_ttd_vendor === undefined ? {} : { vendorSignature: result.status_ttd_vendor }),
     decision: result.keputusan,
     reasons: [...new Set([...result.log.alasan, ...result.flags.filter((f) => f !== 'auto_disabled')])],
     detail: {
       identityPages: result.log.p_id,
       signaturePage: result.log.p_ttd,
+      ...(result.log.p_ttd_vendor === undefined ? {} : { vendorSignaturePage: result.log.p_ttd_vendor }),
       pageKinds: result.log.jenis_halaman,
       ocrConfidence: result.log.ocr_conf,
       signatureSource: result.log.tanda_tangan?.sumber ?? null,

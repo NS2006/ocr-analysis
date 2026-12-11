@@ -12,7 +12,6 @@ import type {
   LoginRequest,
   ManagedUser,
   ReadMark,
-  ReadMode,
   UserAccessChange,
   UserList,
 } from '@contract-ocr/shared-types';
@@ -92,7 +91,6 @@ const fileUrl = (path: string) => `/api/files?path=${enc(path)}`;
 export interface Selection {
   folders: string[];
   files: string[];
-  mode?: ReadMode; // the backend reads with OCR when left out
   unreadOnly?: boolean; // only the PDFs no run has read yet
 }
 
